@@ -18,20 +18,27 @@ export function instrumentValidationCore(core) {
     replace("if(bin.core<1&&residual<3*sq(Math.max(14,noise*2.5)))continue;", "if(bin.core<1&&residual<3*sq(Math.max(14,noise*2.5))){diagnosticAdmission.reason='coreless mixture residual';continue;}");
     replace("palette.push({rgb,lab:lab(...rgb),hex:hex(rgb)});", "diagnosticAdmission.reason='admitted';diagnosticAdmission.index=palette.length;palette.push({rgb,lab:lab(...rgb),hex:hex(rgb)});");
     replace("for(let i=0;i<palette.length;i++)if(modes[i]) {", "globalThis.validationStages.modeUpdates=modes.flatMap((mode,i)=>mode?[{index:i,before:palette[i].hex,rgb:mode.rgb,score:mode.score}]:[]);for(let i=0;i<palette.length;i++)if(modes[i]) {");
-    replace("const correction=resolveMixtures(rgb,opaque,labels,palette,w,h,noise);", "globalThis.validationStages.nearestLabels=Array.from(labels);globalThis.validationStages.recoveredPalette=palette.map(p=>p.hex);const correction=resolveMixtures(rgb,opaque,labels,palette,w,h,noise);");
+    replace("const correction=resolveMixtures(", "globalThis.validationStages.nearestLabels=Array.from(labels);globalThis.validationStages.recoveredPalette=palette.map(p=>p.hex);const correction=resolveMixtures(");
     replace("const folded=foldSourceAliases", "globalThis.validationStages.correctedLabels=Array.from(labels);const folded=foldSourceAliases");
     replace("const started=Date.now();", "globalThis.validationStages={events:[]};const started=Date.now();");
     replace("progress('Separating regions and removing small speckles');", "globalThis.validationStages.preparedRGB=Array.from(rgb);progress('Separating regions and removing small speckles');");
-    replace("const mark=(a,b)=>{bad.add(a);if(b!==undefined)bad.add(b);};", "const mark=(a,b,reason='unclassified',point=null)=>{bad.add(a);if(b!==undefined)bad.add(b);globalThis.validationStages.events.push({reason,point,chains:[a,...(b===undefined?[]:[b])],states:[a,...(b===undefined?[]:[b])].map(id=>({id,retry:g.chains[id].retry,tolerance:g.chains[id].fitTolerance,exact:!!g.chains[id].exact}))});};", 2);
-    replace("))mark(c.id);", "))mark(c.id,undefined,'bounds');");
-    replace("if(segmentConflict(a,b,ta,tb,allowed))mark(c.id,other.id);", "if(segmentConflict(a,b,ta,tb,allowed))mark(c.id,other.id,'intersection',{a,b,c:ta,d:tb});");
-    replace("mark(c.id,other.id);\n              uncertain", "mark(c.id,other.id,'flattening uncertainty',{a,b,c:ta,d:tb});\n              uncertain");
+    // Incremental validators receive trial chains separately from the accepted
+    // graph. Record the actual chain objects at each failure site so a rejected
+    // recipe's retry/tolerance cannot be confused with its accepted predecessor.
+    replace("function createTracer() {\n  'use strict';", "function createTracer() {\n  'use strict';\n  const recordValidationEvent=(chains,reason,point=null)=>{globalThis.validationStages.events.push({reason,point,chains:chains.map(c=>c.id),states:chains.map(c=>({id:c.id,retry:c.retry,tolerance:c.fitTolerance,exact:!!c.exact}))});};");
+    replace("const mark=(a,b)=>{bad.add(a);if(b!==undefined)bad.add(b);};", "const mark=(a,b,reason='unclassified',point=null)=>{bad.add(a);if(b!==undefined)bad.add(b);recordValidationEvent([a,...(b===undefined?[]:[b])].map(id=>g.chains[id]),reason,point);};");
+    replace("if(outside(a)||outside(b))bad.add(c.id);", "if(outside(a)||outside(b)){bad.add(c.id);recordValidationEvent([c],'bounds');}");
+    replace("if(conflict){bad.add(c.id);bad.add(other.id);if(conflict===2){uncertain.add(c.id);uncertain.add(other.id);}}", "if(conflict){bad.add(c.id);bad.add(other.id);recordValidationEvent([c,other],conflict===1?'intersection':'flattening uncertainty',{a,b,c:other.flat[j-1],d:other.flat[j]});if(conflict===2){uncertain.add(c.id);uncertain.add(other.id);}}");
     replace("if(!q){mark(c.id);continue;}", "if(!q){mark(c.id,undefined,'collapsed junction');continue;}");
     replace("entries.forEach(e=>mark(e.id));", "entries.forEach(e=>mark(e.id,undefined,'junction order'));");
     replace("if(signed<=1e-8)g.loops[f.id].flat().forEach(h=>mark(h>>1));", "if(signed<=1e-8)g.loops[f.id].flat().forEach(h=>mark(h>>1,undefined,'face area',f.witness));");
     replace("if(insideSwept(p,c.raw,c.flat)){mark(c.id);localized=true;}", "if(insideSwept(p,c.raw,c.flat)){mark(c.id,undefined,'witness swept band',p);localized=true;}");
     replace("if(!localized)g.loops[id][j].forEach(h=>mark(h>>1));", "if(!localized)g.loops[id][j].forEach(h=>mark(h>>1,undefined,'witness loop',p));");
     replace("if(!found)g.loops[f.id].flat().forEach(h=>mark(h>>1));", "if(!found)g.loops[f.id].flat().forEach(h=>mark(h>>1,undefined,'witness face',p));");
+    replace("if(signed<=1e-8)for(const id of rings[face])for(const edge of records[id].edges)bad.add(edge>>1);", "if(signed<=1e-8)for(const id of rings[face])for(const edge of records[id].edges){bad.add(edge>>1);recordValidationEvent([chains[edge>>1]],'face area',faces[face].witness);}");
+    replace("if(insideSwept(p,c.raw,c.flat)){bad.add(c.id);localized=true;}", "if(insideSwept(p,c.raw,c.flat)){bad.add(c.id);recordValidationEvent([c],'witness swept band',p);localized=true;}");
+    replace("if(!localized)for(const edge of record.edges)bad.add(edge>>1);", "if(!localized)for(const edge of record.edges){bad.add(edge>>1);recordValidationEvent([chains[edge>>1]],'witness loop',p);}");
+    replace("if(!found)for(const id of rings[owner])for(const edge of records[id].edges)bad.add(edge>>1);", "if(!found)for(const id of rings[owner])for(const edge of records[id].edges){bad.add(edge>>1);recordValidationEvent([chains[edge>>1]],'witness face',p);}");
     return core;
 }
 

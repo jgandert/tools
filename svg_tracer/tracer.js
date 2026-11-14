@@ -1065,13 +1065,14 @@ function createTracer() {
     for(const c of chains){endpoints.set(c.a.id,c.a);endpoints.set(c.b.id,c.b);}
     return {nodes:endpoints,edgeCount:edges.length,chains,loops,w,h};
   }
-  function sampleBoundaries(g,rgb,faces,palette,alpha,mixtures=new Map()) {
+  function sampleBoundaries(g,rgb,faces,palette,alpha,mixtures=new Map(),sourceData=null,componentIds=null) {
     // The integer-grid contour determines topology, not the curve's control
     // points. Locate the half-coverage crossing between adjacent pixel centers.
-    // Consecutive samples lie in a common dual-grid cell, so their polygonal
-    // connection preserves the graph. Every junction is still one shared node.
+    // Initial consecutive samples lie in a common dual-grid cell. Source-based
+    // junction recovery below keeps one endpoint shared by every incident chain;
+    // the assembled geometry still passes all topology and ownership checks.
     for(const c of g.chains) {
-      if(c.right<0||c.left<0||c.raw.length<4) {c.samples=c.raw;continue;}
+      if(c.right<0||c.left<0||c.raw.length<4&&(!g.preserveDetails||!g.smoothJunctions)) {c.samples=c.raw;continue;}
       const cr=faces[c.right].color,cl=faces[c.left].color;
       const transparent=cr<0||cl<0;
       if(cr===cl) {c.samples=c.raw;continue;}
@@ -1131,6 +1132,403 @@ function createTracer() {
       // midpoints (which rounds tiny rectangles and biases support-line fits).
       c.samples=mixedSamples?samples:c.raw;
     }
+    if(sourceData&&componentIds&&g.preserveDetails)recoverJunctionSamples(g,faces,palette,sourceData,componentIds);
+    if(g.preserveDetails&&g.smoothJunctions)recoverShortJunctionSamples(g,faces);
+  }
+  function recoverShortJunctionSamples(g,faces) {
+    const border=faces.filter(f=>f.touch&&f.color>=0).sort((a,b)=>b.size-a.size)[0];
+    if(!border)return;
+    const incident=new Map();
+    for(const c of g.chains)if(!c.freeLoop)for(const node of new Set([c.a,c.b])) {
+      if(!incident.has(node.id))incident.set(node.id,[]);
+      incident.get(node.id).push(c);
+    }
+    const hasNearbyCoverage=node=>{
+      let frontier=[node];
+      const seen=new Set([node.id]);
+      for(let step=0;step<3;step++) {
+        const next=[];
+        for(const vertex of frontier)for(const chain of incident.get(vertex.id)||[]) {
+          if(chain.samples!==chain.raw)return true;
+          for(const neighbor of [chain.a,chain.b])if(!seen.has(neighbor.id)&&dist(neighbor.original,node.original)<=3) {
+            seen.add(neighbor.id);
+            next.push(neighbor);
+          }
+        }
+        frontier=next;
+      }
+      return false;
+    };
+    const crossing=(he,start)=>{
+      const c=g.chains[he>>1],forward=start===(he%2===0),p=c.samples;
+      if(p!==c.raw)return p[forward?1:p.length-2];
+      const a=c.raw[forward?0:c.raw.length-1],b=c.raw[forward?1:c.raw.length-2];
+      return point((a.x+b.x)/2,(a.y+b.y)/2);
+    };
+    // Near-coincident incident observations cannot reliably separate their
+    // endpoint tangents. A later topology repair can use the lattice sectors.
+
+    for(const node of g.nodes.values()) {
+      const observations=[];
+      for(const c of incident.get(node.id)||[]) {
+        if(c.a===node)observations.push(crossing(c.id*2,true));
+        if(c.b===node)observations.push(crossing(c.id*2,false));
+      }
+      node.crowdedCoverage=observations.some((p,i)=>observations.slice(i+1).some(q=>dist(p,q)<.1));
+    }
+    const positions=new Map();
+    for(const face of faces)for(const ring of g.loops[face.id]) {
+      if(ring.length<2)continue;
+      const points=ringPoints(ring,g.chains,'samples');
+
+      // Use the minimum source-corner stencil, independent of fitting tolerance.
+
+      const corners=findCorners(points,true,0).map(i=>points[i]);
+      for(let i=0;i<ring.length;i++) {
+        const h=ring[i],previous=ring[(i+ring.length-1)%ring.length],c=g.chains[h>>1],before=g.chains[previous>>1];
+        const node=h%2?c.b:c.a;
+        const branches=incident.get(node.id);
+
+        // Prefer the complete silhouette, including counters, over an interior
+        // shade cut at the same node. All incident branches share its endpoint.
+
+        if(face.color!==border.color&&branches.some(chain=>[chain.left,chain.right].some(id=>id>=0&&faces[id].color===border.color)))continue;
+        if(node.evidence||node.out.length<3||node.out.length>4||node.x===0||node.y===0||node.x===g.w||node.y===g.h)continue;
+        if(c.raw.length>4&&before.raw.length>4)continue;
+        const binary=c.samples===c.raw&&before.samples===before.raw;
+
+        // Cleanup can split a sharpening rim into short binary links beside
+        // an antialiased contour. Only positive cleanup and nearby coverage
+        // permit their continuation; fully binary artwork keeps its lattice.
+
+        if(binary&&(g.noise<=0||!hasNearbyCoverage(node)))continue;
+        if(!binary&&corners.some(p=>dist(p,node.original)<2))continue;
+        if(hasSupportedJunctionCorner(g,{c,start:h%2===0},{c:before,start:previous%2!==0},node))continue;
+        const a=crossing(previous,false),b=crossing(h,true),extent=dist(a,b);
+        if(extent<=EPS||extent>2)continue;
+        const p=project(node.original,a,b).q,shift=dist(p,node.original);
+        if(shift>.85||shift<.02)continue;
+        let score=Infinity;
+        if(face.color!==border.color) {
+          const aPoints=junctionContourSamples(g,{c,start:h%2===0},face.id,node.original);
+          const bPoints=junctionContourSamples(g,{c:before,start:previous%2!==0},face.id,node.original);
+          if(!aPoints.length||!bPoints.length)continue;
+          const u=unit(aPoints[0].x-node.x,aPoints[0].y-node.y),v=unit(bPoints[0].x-node.x,bPoints[0].y-node.y);
+          score=-(u.x*v.x+u.y*v.y);
+
+          // Binary links give coarser directions than coverage observations.
+          // Independent straight supports above still protect real corners.
+
+          if(score<(binary?.5:.8)-EPS)continue;
+        }
+        if(!positions.has(node.id)||score>positions.get(node.id).score)positions.set(node.id,{p:point(p.x,p.y),score});
+      }
+    }
+    for(const [id,{p}] of positions) {
+      const node=g.nodes.get(id);
+      node.evidence=p;
+      for(const c of incident.get(id)) {
+        // A moved binary endpoint needs its adjacent edge-center links too;
+        // retaining the old lattice corners can undo the recovered incident
+        // order during fitting. Keep distant binary evidence unchanged.
+
+        if(c.samples===c.raw) {
+          const last=c.raw.length-1,samples=[c.raw[0]];
+          const near=edge=>edge<=3&&positions.has(c.a.id)||edge>last-3&&positions.has(c.b.id);
+          for(let edge=1;edge<=last;edge++) {
+            const a=c.raw[edge-1],b=c.raw[edge];
+            if(near(edge))samples.push(point((a.x+b.x)/2,(a.y+b.y)/2));
+            if(!near(edge)||edge<last&&!near(edge+1))samples.push(b);
+          }
+          if(!same(samples[samples.length-1],c.raw[last]))samples.push(c.raw[last]);
+          c.samples=samples;
+        }
+        if(c.a===node)c.samples[0]=p;
+        if(c.b===node)c.samples[c.samples.length-1]=p;
+      }
+    }
+  }
+  function recoverJunctionSamples(g,faces,palette,data,ids) {
+    // A lattice junction can lie farther from its true contour than a protected
+    // thin paint's fitting allowance. Recover evidence before fitting, using
+    // original RGB and independent source support; never increase that allowance.
+    // The immutable raw graph remains available for topology and exact fallback.
+    const incident=new Map();
+    const boundaryEdges=new Uint32Array(faces.length);
+    for(const c of g.chains)for(const id of [c.right,c.left])if(id>=0)boundaryEdges[id]+=c.raw.length-1;
+    for(const c of g.chains)if(!c.freeLoop&&!c.closed&&c.samples!==c.raw)for(const [node,start] of [[c.a,true],[c.b,false]]) {
+      if(node.out.length!==3||node.x<3||node.y<3||node.x>g.w-3||node.y>g.h-3)continue;
+      if(!incident.has(node.id))incident.set(node.id,[]);
+      incident.get(node.id).push({c,start,node,right:start?c.right:c.left,left:start?c.left:c.right});
+    }
+    // A short outer chain may stop at a second three-paint junction before it
+    // reaches the support radius. Continue only across a unique high-contrast
+    // interface that retains one original face on the same side for the whole
+    // route. A low-contrast shade cut, a turn, or an ambiguous continuation
+    // retains the ordinary local reconstruction.
+    const sourceRays=entry=>{
+      const route=[entry],seen=new Set([entry.c.id]);
+      let length=0,current=entry,sharedSide=null;
+      for(let step=0;step<4;step++) {
+        const points=current.c.samples;
+        for(let i=1;i<points.length&&length<26;i++)length+=dist(points[i-1],points[i]);
+        if(length>=26)break;
+        const end=current.start?current.c.b:current.c.a;
+        const choices=(incident.get(end.id)||[]).filter(next=>{
+          if(seen.has(next.c.id))return false;
+          if(sharedSide?next[sharedSide]!==entry[sharedSide]:next.left!==entry.left&&next.right!==entry.right)return false;
+          const R=palette[faces[next.right]?.color]?.rgb,L=palette[faces[next.left]?.color]?.rgb;
+          return R&&L&&R.reduce((sum,value,c)=>sum+sq(value-L[c]),0)>=sq(80);
+        });
+        if(choices.length!==1)break;
+        const next=choices[0],nextPoints=next.c.samples;
+        sharedSide??=next.left===entry.left?'left':'right';
+        const before=sampleOffset(points,current.start?points.length-1:0,current.start?-3:3,false);
+        const after=sampleOffset(nextPoints,next.start?0:nextPoints.length-1,next.start?3:-3,false);
+        const a=unit(end.x-before.x,end.y-before.y),b=unit(after.x-end.x,after.y-end.y);
+        if(a.x*b.x+a.y*b.y<.75)break;
+        route.push(next);seen.add(next.c.id);current=next;
+      }
+      return route;
+    };
+    // Integrate each paint's wedge over square pixels. A junction is shared
+    // evidence from all three paints; independently projecting its interfaces
+    // cannot preserve either their common endpoint or a narrow paint's width.
+    const clip=(poly,nx,ny,k)=>{
+      const out=[];
+      for(let i=0;i<poly.length;i++) {
+        const a=poly[i],b=poly[(i+1)%poly.length],u=a.x*nx+a.y*ny-k,v=b.x*nx+b.y*ny-k;
+        if(u>=0)out.push(a);
+        if((u>=0)!==(v>=0)){const t=u/(u-v);out.push({x:a.x+t*(b.x-a.x),y:a.y+t*(b.y-a.y)});}
+      }
+      return out;
+    };
+    const wedge=(x,y,px,py,a,b)=>{
+      let span=b-a;while(span<0)span+=TAU;while(span>=TAU)span-=TAU;
+      const complement=span>Math.PI;
+      if(complement)[a,b]=[b,a];
+      let poly=[{x:x-px,y:y-py},{x:x+1-px,y:y-py},{x:x+1-px,y:y+1-py},{x:x-px,y:y+1-py}];
+      poly=clip(poly,-Math.sin(a),Math.cos(a),0);
+      poly=clip(poly,Math.sin(b),-Math.cos(b),0);
+      let value=0;
+      for(let i=0;i<poly.length;i++){const p=poly[i],q=poly[(i+1)%poly.length];value+=p.x*q.y-p.y*q.x;}
+      value=Math.abs(value)/2;
+      return complement?1-value:value;
+    };
+    const rayPixels=(entry,near,far)=>{
+      const seen=new Set(),pixels=[];
+      const last=entry.route[entry.route.length-1];
+      for(const part of entry.route) {
+        const raw=part.c.raw,R=palette[faces[part.right].color].rgb,L=palette[faces[part.left].color].rgb;
+        const D=R.map((v,j)=>v-L[j]),den=D.reduce((sum,v)=>sum+v*v,0);
+        const paint={R,L,D,den,limit:sq(Math.max(2,Math.sqrt(den/3)*.04))};
+        for(let i=1;i<raw.length;i++) {
+          const a=raw[part.start?i-1:raw.length-i],b=raw[part.start?i:raw.length-i-1];
+          const x=(a.x+b.x)/2,y=(a.y+b.y)/2,d=dist({x,y},entry.node.original);
+          if(d<near)continue;if(d>far)break;
+          if(part!==entry&&dist({x,y},part.node.original)<1.75)continue;
+          if(part!==last&&dist({x,y},(part.start?part.c.b:part.c.a).original)<1.75)continue;
+          for(const sign of [-.5,.5]) {
+            const px=Math.floor(x+sign*(a.y-b.y)),py=Math.floor(y+sign*(b.x-a.x)),p=py*g.w+px;
+            if(seen.has(p))continue;seen.add(p);
+            if(data[4*p+3]!==255||(ids[p]!==part.left&&ids[p]!==part.right))return null;
+            pixels.push({x:px+.5,y:py+.5,rgb:[data[4*p],data[4*p+1],data[4*p+2]],paint});
+          }
+        }
+      }
+      return pixels;
+    };
+    for(const entries of incident.values()) {
+      if(entries.length!==3)continue;
+      const node=entries[0].node,faceIds=[...new Set(entries.flatMap(e=>[e.right,e.left]))];
+      if(faceIds.length!==3||faceIds.some(id=>id<0||faces[id].color<0))continue;
+      if(new Set(faceIds.map(id=>faces[id].color)).size!==3)continue;
+      // Match the existing narrow-network area/perimeter screen. Broad filled
+      // regions and binary boundaries do not need this additional inference.
+      if(!faceIds.some(id=>faces[id].size/Math.max(1,boundaryEdges[id])<=3))continue;
+      let supported=true;
+      for(const e of entries) {
+        e.points=e.start?e.c.samples:e.c.samples.slice().reverse();
+        // Match the local two-pixel source stencil. A farther ray sample can
+        // already lie past the bend of a short, genuine shade termination.
+        const q=sampleOffset(e.points,0,2,false),direction=unit(q.x-node.x,q.y-node.y);
+        if(dist(q,node.original)<1.5){supported=false;break;}
+        e.rayPoint=q;
+        const R=palette[faces[e.right].color].rgb,L=palette[faces[e.left].color].rgb;
+        e.contrast=Math.sqrt(R.reduce((sum,v,j)=>sum+sq(v-L[j]),0));
+        e.route=e.contrast>=80?sourceRays(e):[e];
+        const supportPoints=[];
+        for(let k=0;k<e.route.length;k++) {
+          const part=e.route[k],points=part.c.samples;
+          for(let j=0;j<points.length;j++) {
+            const q=points[part.start?j:points.length-1-j];
+            if(dist(q,node.original)>8)break;
+            if(k&&dist(q,part.node.original)<1.75)continue;
+            if(k<e.route.length-1&&dist(q,(part.start?part.c.b:part.c.a).original)<1.75)continue;
+            supportPoints.push(q);
+          }
+        }
+        e.angle=Math.atan2(direction.y,direction.x);
+        e.support=null;
+        for(const radius of [4,6,8]) {
+          const p=[];
+          for(const q of supportPoints){const d=dist(q,node.original);if(d>radius)break;if(d>=1.75)p.push(q);}
+          if(p.length<4||dist(p[0],p[p.length-1])<2)continue;
+          const fit=fitLineTLS(p);
+          if(fit.rms<=.1&&fit.max<=.2)e.support={...fit,radius};
+        }
+      }
+      if(!supported)continue;
+      const supports=entries.filter(e=>e.support?.radius===8&&e.contrast>=80).sort((a,b)=>b.contrast-a.contrast);
+      if(supports.length<2)continue;
+      for(const e of entries)if(!supports.includes(e))e.support=null;
+      // The first eight pixels propose directions only. Refine supported rays
+      // from original two-paint area coverage farther from the junction, where
+      // the third paint cannot bias a pairwise mixture. Off-mixture RGB rejects
+      // the model; source samples beyond sixteen pixels remain withheld.
+      for(const e of supports) {
+        const pixels=rayPixels(e,3,16);
+        if(!pixels){supported=false;break;}
+        const mixed=[];
+        for(const p of pixels) {
+          const {L,D,den}=p.paint;
+          const coverage=D.reduce((sum,v,j)=>sum+(p.rgb[j]-L[j])*v,0)/den;
+          if(coverage<=.01||coverage>=.99)continue;
+          if(D.reduce((sum,v,j)=>sum+sq(p.rgb[j]-L[j]-coverage*v),0)>9){supported=false;break;}
+          mixed.push({...p,coverage});
+        }
+        if(!supported||mixed.length<4||dist(mixed[0],mixed[mixed.length-1])<3){supported=false;break;}
+        const original=e.support;
+        for(let iteration=0;iteration<5;iteration++) {
+          const sign=Math.cos(e.angle)*e.support.dx+Math.sin(e.angle)*e.support.dy<0?-1:1;
+          const nx=-sign*e.support.dy,ny=sign*e.support.dx;
+          const points=mixed.map(p=>{const d=boxCoverageDistance(p.coverage,Math.abs(nx),Math.abs(ny));return {x:p.x-nx*d,y:p.y-ny*d};});
+          e.support={...fitLineTLS(points),radius:8};
+        }
+        if(e.support.rms>.1||e.support.max>.2||Math.abs(e.support.dx*original.dy-e.support.dy*original.dx)>.12){supported=false;break;}
+        const sign=Math.cos(e.angle)*e.support.dx+Math.sin(e.angle)*e.support.dy<0?-1:1;
+        e.angle=Math.atan2(sign*e.support.dy,sign*e.support.dx);
+      }
+      if(!supported)continue;
+      let normal=null,fixed=null;
+      const [a,b]=supports,turn=Math.sin(a.angle-b.angle),dot=Math.cos(a.angle-b.angle);
+      // Two independent supports identify their intersection. Opposite nearly
+      // parallel supports identify only the common contour's normal position:
+      // preserve the tangential paint-cut position even for well-separated RGB.
+      // A curved third branch otherwise lets an accurate white edge conceal a
+      // displaced shade termination. Near-collinear paint RGB adds no freedom.
+      if(Math.abs(turn)>.35)fixed=intersection(a.support,b.support);
+      else if(dot<-.98)normal=unit(-Math.sin(a.angle)+Math.sin(b.angle),Math.cos(a.angle)-Math.cos(b.angle));
+      else continue;
+      if(fixed&&dist(fixed,node.original)>1.25)continue;
+      entries.sort((a,b)=>a.angle-b.angle);
+      if(entries.some((e,i)=>e.right!==entries[(i+1)%3].left))continue;
+      const pixels=[];
+      for(let y=node.y-2;y<node.y+2;y++)for(let x=node.x-2;x<node.x+2;x++) {
+        const pixel=y*g.w+x,p=pixel*4;if(data[p+3]!==255||!faceIds.includes(ids[pixel])){supported=false;break;}
+        if(sq(x+.5-node.x)+sq(y+.5-node.y)>2.6)continue;
+        pixels.push({x,y,rgb:[data[p],data[p+1],data[p+2]]});
+      }
+      if(!supported)continue;
+      const paint=entries.map(e=>palette[faces[e.right].color].rgb);
+      const at=p=>[p.x,p.y,...entries.map(e=>e.support?e.angle:Math.atan2(e.rayPoint.y-p.y,e.rayPoint.x-p.x))];
+      const initial=at(node.original);
+      const rasterError=v=>{
+        let error=0;
+        for(const p of pixels) {
+          const predicted=[0,0,0];
+          for(let i=0;i<3;i++) {
+            const weight=wedge(p.x,p.y,v[0],v[1],v[i+2],v[(i+1)%3+2]);
+            for(let j=0;j<3;j++)predicted[j]+=weight*paint[i][j];
+          }
+          for(let j=0;j<3;j++)error+=sq(predicted[j]-p.rgb[j]);
+        }
+        return error/(pixels.length*3);
+      };
+      const loss=v=>{
+        if(Math.hypot(v[0]-node.x,v[1]-node.y)>1.25)return Infinity;
+        let rotation=0;
+        for(let i=0;i<3;i++) {
+          const change=v[i+2]-initial[i+2];
+          if(Math.abs(Math.atan2(Math.sin(change),Math.cos(change)))>.55)return Infinity;
+          let span=v[(i+1)%3+2]-v[i+2];while(span<0)span+=TAU;
+          if(span<.12||span>TAU-.12)return Infinity;
+          rotation+=span;
+        }
+        // The three wedges must partition one full turn. Independent wrapped
+        // span bounds alone can admit an inverted ray order that covers twice.
+        if(Math.abs(rotation-TAU)>1e-8)return Infinity;
+        let support=0;
+        for(const e of supports) {
+          const l=e.support;
+          support+=sq(-(v[0]-l.x)*l.dy+(v[1]-l.y)*l.dx);
+        }
+        return rasterError(v)+100*support;
+      };
+      const extendedSupport=supports.some(e=>e.route.length>1);
+      let value=at(fixed||node.original),error=loss(value);
+      const originalError=loss(initial),originalRasterError=rasterError(initial);
+      if(normal)for(const step of [.25,.125,.0625,.03125,.015625,.0078125,.00390625])for(let pass=0;pass<8;pass++) {
+        let improved=false;
+        for(const sign of [-1,1]) {
+          const trial=at({x:value[0]+step*sign*normal.x,y:value[1]+step*sign*normal.y});
+          const next=loss(trial);
+          if(next+1e-9<error){value=trial;error=next;improved=true;}
+        }
+        if(!improved)break;
+      }
+      const position=point(value[0],value[1]);
+      const sourceError=rasterError(value);
+      // A lower regularized loss cannot pay for worse RGB evidence. Require a
+      // separate source improvement and small absolute source residual as well.
+      if(!Number.isFinite(error)||sourceError>9||sourceError>originalRasterError*.65||error>originalError*.65||dist(position,node.original)<.04)continue;
+      if(supports.some(e=>Math.abs(-(position.x-e.support.x)*e.support.dy+(position.y-e.support.y)*e.support.dx)>.15))continue;
+      // Pixels farther down the two supported rays were withheld from the
+      // junction fit. Their original RGB must independently support the same
+      // square-pixel coverage model before it can replace lattice evidence.
+      for(let i=0;i<entries.length;i++) {
+        const e=entries[i];if(e.support?.radius!==8)continue;
+        const pixels=rayPixels(e,16,24);if(!pixels){supported=false;break;}
+        const nx=-Math.sin(value[i+2]),ny=Math.cos(value[i+2]);
+        const errors=new Map();
+        for(const p of pixels) {
+          const coverage=boxCoverage((p.x-position.x)*nx+(p.y-position.y)*ny,Math.abs(nx),Math.abs(ny));
+          const {L,D}=p.paint,aggregate=errors.get(p.paint)||{sum:0,count:0};
+          for(let channel=0;channel<3;channel++)aggregate.sum+=sq(p.rgb[channel]-L[channel]-coverage*D[channel]);
+          aggregate.count++;errors.set(p.paint,aggregate);
+        }
+        // Every continued interface keeps its own contrast-dependent budget;
+        // a stronger neighbor cannot pay for a weaker interface's source error.
+        if(pixels.length<6)supported=false;
+        for(const [paint,{sum,count}] of errors)if(sum/(count*3)>paint.limit)supported=false;
+        if(!supported)break;
+      }
+      if(!supported)continue;
+      const edits=[];
+      for(let i=0;i<entries.length;i++) {
+        const e=entries[i],dx=Math.cos(value[i+2]),dy=Math.sin(value[i+2]),points=e.points.slice(),remove=new Set();
+        points[0]=position;
+        // Only independently supported straight rays can replace their nearby
+        // coverage samples. Keep the third branch's interior evidence, including
+        // curved paint cuts, while updating its one shared endpoint.
+        for(let j=1;e.support&&j<points.length-1&&dist(e.points[j],node.original)<2.25;j++) {
+          const q=e.points[j],t=(q.x-position.x)*dx+(q.y-position.y)*dy;
+          if(t<=.02){remove.add(j);continue;}
+          const projected=point(position.x+t*dx,position.y+t*dy);
+          if(dist(q,projected)>.85){supported=false;break;}
+          points[j]=projected;
+        }
+        if(!supported)break;
+        edits.push({e,points:points.filter((_,j)=>!remove.has(j))});
+      }
+      if(!supported)continue;
+      node.evidence=position;
+      for(const {e,points} of edits) {
+        if(!e.support)e.c[e.start?'junctionOriginalA':'junctionOriginalB']=e.points[0];
+        else if(extendedSupport)e.c[e.start?'junctionTangentA':'junctionTangentB']={x:Math.cos(e.angle)*(e.start?1:-1),y:Math.sin(e.angle)*(e.start?1:-1)};
+        e.c.samples=e.start?points:points.reverse();
+      }
+    }
   }
   function boxCoverageDistance(coverage,a,b) {
     if(a<b)[a,b]=[b,a];
@@ -1139,6 +1537,15 @@ function createTracer() {
     if(coverage<tail)return -(a+b)/2+Math.sqrt(2*a*b*coverage);
     if(coverage>1-tail)return (a+b)/2-Math.sqrt(2*a*b*(1-coverage));
     return a*(coverage-.5);
+  }
+  function boxCoverage(distance,a,b) {
+    if(a<b)[a,b]=[b,a];
+    if(b<1e-6)return clamp(.5+distance/a,0,1);
+    if(distance<=-(a+b)/2)return 0;
+    if(distance>=(a+b)/2)return 1;
+    if(distance<-(a-b)/2)return sq(distance+(a+b)/2)/(2*a*b);
+    if(distance>(a-b)/2)return 1-sq((a+b)/2-distance)/(2*a*b);
+    return .5+distance/a;
   }
 
   function ringPoints(ring,chains,key='raw') {
@@ -1261,6 +1668,17 @@ function createTracer() {
       if(dist(a,b)<2||dist(b,c)<2)return null;
       const turn=Math.acos(clamp(((b.x-a.x)*(c.x-b.x)+(b.y-a.y)*(c.y-b.y))/(dist(a,b)*dist(b,c)),-1,1));
       if(turn<.24)return null;
+
+      // Distance alone lets short chords polygonize a smooth arc. A proposed
+      // vertex also needs turning in its local source neighborhood, measured
+      // on the contour rather than at the support-line intersection.
+      let nearest=0;
+      for(let i=1;i<p.length;i++)if(dist2(p[i],b)<dist2(p[nearest],b))nearest=i;
+      const radius=Math.max(3,Math.min(5,2+tol*2));
+      const before=sampleOffset(raw,nearest,-radius,true),after=sampleOffset(raw,nearest,radius,true),q=p[nearest];
+      const incoming=unit(q.x-before.x,q.y-before.y),outgoing=unit(after.x-q.x,after.y-q.y);
+      const localTurn=Math.acos(clamp(incoming.x*outgoing.x+incoming.y*outgoing.y,-1,1));
+      if(localTurn<turn*.5)return null;
     }
     let poly=[...verts,verts[0]],err=bidirectionalError(raw,poly,tol);if(!err)return null;
     // Axis-aligned rectangles get exact, common horizontal/vertical supports.
@@ -1660,22 +2078,77 @@ function createTracer() {
       return binaryStraightSpans(p,tol,ta,tb);
     }
 
-    // A long straight support must survive fitting the adjoining bend. A
-    // single cubic can otherwise spend its error allowance bowing that line.
-    const limit=Math.min(tol,.12);
+    // A long straight support must survive fitting the adjoining bend. Fit
+    // its complete sample set rather than connecting two noisy end samples.
+    // Shared endpoints remain fixed and the original error budget still applies.
+    const limit=Math.min(tol,.25);
     const indices=rdpIndices(p,limit);
     const spans=[];
     for(let i=1;i<indices.length;i++) {
-      const lo=indices[i-1];
-      const hi=indices[i];
-      const segment=line(p[lo],p[hi]);
-      if(dist(segment.a,segment.b)<12)continue;
-      const residual=p.slice(lo,hi+1).reduce((sum,q)=>sum+sq(segmentDistance(q,segment.a,segment.b)),0)/(hi-lo+1);
-      if(residual>sq(Math.min(tol,.04)))continue;
-      if(!tangentsAgree(segment,lo===0?ta:null,hi===p.length-1?tb:null))continue;
+      const consumed=spans[spans.length-1]?.hi;
+      const first=consumed>indices[i-1]?consumed+1:indices[i-1],last=indices[i];
+      if(first>=last||dist(p[first],p[last])<12)continue;
+      const propose=(lo,hi)=>{
+        if(dist(p[lo],p[hi])<12)return null;
+        const points=p.slice(lo,hi+1),support=fitLineTLS(points);
+        if(support.rms>Math.min(tol,.07)||support.max>Math.min(tol,.2))return null;
+        const anchor=lo===0?p[lo]:hi===p.length-1?p[hi]:null;
+        const fit=anchor?fitLineTLS(points,anchor):support;
+        const onLine=q=>{const t=(q.x-fit.x)*fit.dx+(q.y-fit.y)*fit.dy;return point(fit.x+t*fit.dx,fit.y+t*fit.dy);};
+        const segment=line(lo===0?p[lo]:onLine(p[lo]),hi===p.length-1?p[hi]:onLine(p[hi]));
+        if(!tangentsAgree(segment,lo===0?ta:null,hi===p.length-1?tb:null))return null;
+        if(!bidirectionalError(points,[segment.a,segment.b],tol))return null;
+        return {lo,hi,segment};
+      };
+      let candidate=propose(first,last);
+      // RDP places its split at the extreme sample of a bend or raster fringe,
+      // not necessarily at the end of the straight support. Search only a
+      // three-pixel neighborhood of those splits for the longest independently
+      // supported interior. Its omitted endpoints keep their ordinary curves,
+      // and every candidate uses the original support and fitting thresholds.
+      if(!candidate) {
+        let left=first,right=last;
+        while(left+1<right&&dist(p[first],p[left+1])<=3)left++;
+        while(right-1>left&&dist(p[last],p[right-1])<=3)right--;
+        for(let trim=1;trim<=left-first+last-right&&!candidate;trim++) {
+          for(let a=Math.max(0,trim-(last-right));a<=Math.min(trim,left-first);a++) {
+            const next=propose(first+a,last-(trim-a));
+            if(next&&(!candidate||dist2(next.segment.a,next.segment.b)>dist2(candidate.segment.a,candidate.segment.b)))candidate=next;
+          }
+        }
+      }
+      if(!candidate)continue;
+      // A short RDP neighbor may be the same straight support split by a
+      // noisy endpoint. Include it only while the full original evidence
+      // still passes; do not search across another long support or bend.
       const previous=spans[spans.length-1];
-      if(previous?.hi===lo&&!tangentsAgree(segment,segmentTangent(previous.segment),null))continue;
-      spans.push({lo,hi,segment});
+      const before=indices[Math.max(0,i-2)],after=indices[Math.min(indices.length-1,i+1)];
+      const lower=Math.max(previous?previous.hi+1:0,dist(p[before],p[first])<12?before:first);
+      const upper=dist(p[last],p[after])<12?after:last;
+      // Growing one end adds source evidence and can make the other end's
+      // previously rejected sample pass the same support gates. Keep the
+      // established extension order, then revisit both bounded ends until
+      // neither can grow. Every accepted step strictly enlarges this span.
+      let extended;
+      do {
+        extended=false;
+        while(candidate.lo>lower) {
+          const next=propose(candidate.lo-1,candidate.hi);
+          if(!next)break;
+          candidate=next;extended=true;
+        }
+        while(candidate.hi<upper) {
+          const next=propose(candidate.lo,candidate.hi+1);
+          if(!next)break;
+          candidate=next;extended=true;
+        }
+      } while(extended);
+      const {lo,hi,segment}=candidate;
+      // Separate TLS projections of one shared sample need not coincide, even
+      // when their directions agree. Leave a disconnected neighbor to ordinary
+      // fitting rather than exporting different forward/reverse shared edges.
+      if(previous?.hi===lo&&(!same(previous.segment.b,segment.a)||!tangentsAgree(segment,segmentTangent(previous.segment),null)))continue;
+      spans.push(candidate);
     }
     return spans;
   }
@@ -1784,7 +2257,7 @@ function createTracer() {
       const ellipse=ellipseArcFit(p,tol);if(ellipse&&tangentsAgree(ellipse,ta,tb))return [ellipse];
     }
     const straight=preserveStraight?straightSpans(p,tol,ta,tb):[];
-    if(straight.length) {
+    while(straight.length) {
       const terminals=new Map();
       const binary=p.slice(1,-1).every(q=>Number.isInteger(q.x)&&Number.isInteger(q.y));
       const supports=straight.slice();
@@ -1803,6 +2276,7 @@ function createTracer() {
         else right.segment.a=terminal.b;
         terminals.set(left.hi,{hi:right.lo,segments});
       }
+      const source=p;
       p=p.slice();
       for(const {lo,hi,segment} of straight) {
         p[lo]=segment.a;
@@ -1827,15 +2301,69 @@ function createTracer() {
         if(terminal?.hi===p.length-1)out.push(...terminal.segments);
         else out.push(...fitSpan(p.slice(start),tol,tangent,tb,true,preserveStraight));
       }
-      return out;
+      // Projected support endpoints also change their adjoining curves. Check
+      // the combined result against the untouched source span before accepting;
+      // separate per-piece checks can otherwise cause a whole-chain fallback.
+      // Flattening joins segment endpoints and cannot diagnose a disconnected
+      // sequence by itself. Require continuity before comparing its distances.
+      if(out.every((segment,i)=>!i||same(out[i-1].b,segment.a))&&bidirectionalError(source,flatten(out,.0125),tol)) {
+        // The bridges between AA supports were fitted with both line tangents.
+        // A two-sample fallback can silently replace that bridge by a line and
+        // introduce a corner into a smooth curve. Drop the shorter conflicting
+        // support and refit the enlarged gap; retain the stronger straight run.
+        // Each retry removes one proposal and keeps the original evidence budget.
+        let rejected=-1;
+        if(!binary)for(let k=1;k<straight.length&&rejected<0;k++) {
+          const left=out.indexOf(straight[k-1].segment),right=out.indexOf(straight[k].segment);
+          for(let i=left+1;i<=right;i++)if(!tangentsAgree(out[i],segmentTangent(out[i-1],false),null)) {
+            const length=span=>dist2(span.segment.a,span.segment.b);
+            rejected=length(straight[k-1])<length(straight[k])?k-1:k;
+            break;
+          }
+        }
+        if(rejected<0)return out;
+        straight.splice(rejected,1);p=source;continue;
+      }
+      p=source;break;
     }
-    const result=fitSmoothSpan(p,tol,ta||tangentAt(p,0),tb||tangentAt(p,p.length-1));
+    // Thin protected coverage contours need accurate curved bridges as well as
+    // straight supports. Spending the whole chain budget on each bridge can
+    // move opposite outline edges apart or retain a short, false line support.
+    // Keep the chain's validation allowance for noisy evidence and junctions;
+    // only the smooth approximation uses this finer target. Match the minimum
+    // support length; short junction branches retain their ordinary fit rather
+    // than following uncertain coverage samples more closely.
+    const coverage=preserveStraight&&tol<=.35&&dist(p[0],p[p.length-1])>=12&&p.slice(1,-1).some(q=>!Number.isInteger(q.x)||!Number.isInteger(q.y));
+    const fitTolerance=coverage?Math.min(tol,.125):tol;
+    const result=fitSmoothSpan(p,fitTolerance,ta||tangentAt(p,0),tb||tangentAt(p,p.length-1));
     return result;
   }
   function fitOpen(p,tol,ta=null,tb=null,preserveStraight=false) {
     const corners=findCorners(p,false,tol),indices=[0,...corners,p.length-1],out=[];
     for(let i=1;i<indices.length;i++)out.push(...fitSpan(p.slice(indices[i-1],indices[i]+1),tol,i===1?ta:null,i===indices.length-1?tb:null,true,preserveStraight));
     return out;
+  }
+  function fitJunctionBranch(p,c,tol,ta,tb,preserveStraight) {
+    // A moved shared endpoint does not supply new interior evidence for an
+    // unsupported branch. Preserve the branch's original fit and transport only
+    // its terminal control with that endpoint; otherwise a fresh fit can spend
+    // the full tolerance again and bow a real curved paint termination.
+    const original=p.slice();
+    if(c.junctionOriginalA)original[0]=c.junctionOriginalA;
+    if(c.junctionOriginalB)original[original.length-1]=c.junctionOriginalB;
+    const segments=fitOpen(original,tol,ta,tb,preserveStraight);
+    for(const [start,from,to] of [[true,original[0],p[0]],[false,original[original.length-1],p[p.length-1]]]) {
+      if(same(from,to))continue;
+      const s=segments[start?0:segments.length-1];
+      if(s.type!=='L'&&s.type!=='C')return null;
+      s[start?'a':'b']=to;
+      if(s.type==='C') {
+        const key=start?'c1':'c2',control=s[key];
+        s[key]=point(control.x+to.x-from.x,control.y+to.y-from.y);
+      }
+    }
+    if(!tangentsAgree(segments[0],ta,null)||!tangentsAgree(segments[segments.length-1],null,tb))return null;
+    return bidirectionalError(p,flatten(segments,.0125),tol)?segments:null;
   }
   function fitClosed(p,tol,free=true,preserveStraight=false,ta=null,tb=null) {
     let corners=findCorners(p,true,tol);
@@ -1885,6 +2413,33 @@ function createTracer() {
     }
     out.push({x:B.q.x,y:B.q.y});return out;
   }
+  function polygonGuideParts(g,proposal,tol,corners=new Map()) {
+    const todo=[],positions=new Map();let ok=true;
+    for(const he of proposal.ring){
+      const c=g.chains[he>>1];if(c.guide){ok=false;break;}
+      const pts=c.freeLoop?((he&1)?proposal.fit.points.slice().reverse():proposal.fit.points.slice()):polygonPart(proposal.fit.points,corners.get(c.a.id)||c.a.evidence||c.raw[0],corners.get(c.b.id)||c.b.evidence||c.raw[c.raw.length-1],!(he&1));
+
+      // An interior interface cannot occupy the frame, whose outside face
+      // is -1. A projection near a polygon corner can add a border backtrack.
+      const overlapsFrame=c.right>=0&&c.left>=0&&pts.slice(1).some((p,i)=>{
+        const q=pts[i];
+        return !same(p,q)&&((p.x===q.x&&(p.x===0||p.x===g.w))||(p.y===q.y&&(p.y===0||p.y===g.h)));
+      });
+      if(overlapsFrame) {
+        ok=false;
+        break;
+      }
+      if(!bidirectionalError(c.samples,pts,Math.min(tol,c.detailTolerance||tol))){ok=false;break;}
+      if(!c.freeLoop)for(const [node,p] of [[c.a,pts[0]],[c.b,pts[pts.length-1]]]){
+        if(dist(node.evidence||node.original,p)>Math.min(tol,c.detailTolerance||tol)){ok=false;break;}
+        if((node.x===0&&p.x!==0)||(node.x===g.w&&p.x!==g.w)||(node.y===0&&p.y!==0)||(node.y===g.h&&p.y!==g.h)){ok=false;break;}
+        if(node.locked&&dist(node.p,p)>1e-8){ok=false;break;}
+        positions.set(node.id,p);
+      }
+      todo.push({c,pts});
+    }
+    return ok?{todo,positions}:null;
+  }
   function installPolygonGuides(g,faces,tol) {
     const proposals=[];
     for(const face of faces) {
@@ -1901,31 +2456,65 @@ function createTracer() {
     proposals.sort((a,b)=>a.fit.points.length-b.fit.points.length||a.fit.error.rms-b.fit.error.rms);
     let accepted=0;
     for(const proposal of proposals) {
-      const todo=[],positions=new Map();let ok=true;
-      for(const he of proposal.ring){
-        const c=g.chains[he>>1];if(c.guide){ok=false;break;}
-        const pts=c.freeLoop?((he&1)?proposal.fit.points.slice().reverse():proposal.fit.points.slice()):polygonPart(proposal.fit.points,c.raw[0],c.raw[c.raw.length-1],!(he&1));
-
-        // An interior interface cannot occupy the frame, whose outside face
-        // is -1. A projection near a polygon corner can add a border backtrack.
-        const overlapsFrame=c.right>=0&&c.left>=0&&pts.slice(1).some((p,i)=>{
-          const q=pts[i];
-          return !same(p,q)&&((p.x===q.x&&(p.x===0||p.x===g.w))||(p.y===q.y&&(p.y===0||p.y===g.h)));
-        });
-        if(overlapsFrame) {
-          ok=false;
-          break;
-        }
-        if(!bidirectionalError(c.samples,pts,Math.min(tol,c.detailTolerance||tol))){ok=false;break;}
-        if(!c.freeLoop)for(const [node,p] of [[c.a,pts[0]],[c.b,pts[pts.length-1]]]){
-          if(dist(node.original,p)>Math.min(tol,c.detailTolerance||tol)){ok=false;break;}
-          if((node.x===0&&p.x!==0)||(node.x===g.w&&p.x!==g.w)||(node.y===0&&p.y!==0)||(node.y===g.h&&p.y!==g.h)){ok=false;break;}
-          if(node.locked&&dist(node.p,p)>1e-8){ok=false;break;}
-          positions.set(node.id,p);
-        }
-        todo.push({c,pts});
+      const original=polygonGuideParts(g,proposal,tol);
+      if(!original) {
+        // A rejected complete polygon can still supply evidence that its long
+        // straight sections deserve separate fits. Keep every chain's own
+        // tolerance and its unresolved corner and junction geometry.
+        for(const he of proposal.ring)g.chains[he>>1].preserveStraight=true;
+        continue;
       }
-      if(!ok)continue;
+      const junctions=new Map();
+      for(const he of proposal.ring) {
+        const c=g.chains[he>>1];
+        if(c.freeLoop||c.closed||c.samples.length<8)continue;
+        for(const [node,start] of [[c.a,true],[c.b,false]]) {
+          if(node.out.length!==3||node.x===0||node.x===g.w||node.y===0||node.y===g.h)continue;
+          const samples=start?c.samples:c.samples.slice().reverse();
+          if(!junctions.has(node.id))junctions.set(node.id,[]);
+          junctions.get(node.id).push({c,node,samples});
+        }
+      }
+      const corners=new Map(),poly=proposal.fit.points;
+      for(const [id,entries] of junctions) {
+        if(entries.length!==2)continue;
+        const [a,b]=entries,limit=Math.min(tol,a.c.detailTolerance||tol,b.c.detailTolerance||tol);
+        let nearest=limit;
+        for(let i=0;i<poly.length-1;i++) {
+          const vertex=poly[i],distance=dist(a.node.evidence||a.node.original,vertex);
+          if(distance>nearest)continue;
+          const prev=poly[(i+poly.length-2)%(poly.length-1)],next=poly[i+1];
+          const u=unit(prev.x-vertex.x,prev.y-vertex.y),v=unit(next.x-vertex.x,next.y-vertex.y);
+          const dot=(p,q)=>p.x*q.x+p.y*q.y;
+          const directions=entries.map(entry=>{
+            const samples=entry.samples.slice();
+
+            // Test support at the proposed shared endpoint. The lattice node
+            // can sit off both sides and bias an endpoint tangent away from them.
+            samples[0]=vertex;
+            return tangentAt(samples,0,Math.min(9,Math.max(3,samples.length/3)));
+          });
+          const [aDirection,bDirection]=directions;
+
+          // Partition a supported polygon corner at its graph junction when
+          // both incident contours follow its sides. Nearest-point projection
+          // alone can put both endpoints on one side and add a false connector.
+          if(Math.max(Math.min(dot(aDirection,u),dot(bDirection,v)),Math.min(dot(aDirection,v),dot(bDirection,u)))<.95)continue;
+          corners.set(id,vertex);
+          nearest=distance;
+        }
+      }
+      const adjusted=corners.size?polygonGuideParts(g,proposal,tol,corners):null;
+      const supported=adjusted&&adjusted.todo.every(({c,pts})=>{
+        if(c.freeLoop)return true;
+        const limit=Math.min(tol,c.detailTolerance||tol);
+        const detected=findCorners(c.samples,c.closed,limit).map(i=>c.samples[i]);
+
+        // Moving junctions must not rescue a guide whose interior corners the
+        // ordinary open-chain fitter rejects, particularly on tight smooth bends.
+        return pts.slice(1,-1).every(p=>detected.some(q=>dist(p,q)<=limit));
+      });
+      const {todo,positions}=supported?adjusted:original;
       for(const [id,p] of positions){const n=g.nodes.get(id);n.p=p;n.locked=true;}
       for(const {c,pts} of todo)c.guide=pts;
       accepted++;
@@ -1950,9 +2539,9 @@ function createTracer() {
       const limit=Math.min(tol,...chains.map(c=>c.detailTolerance||tol)),fit=closedPrimitive(raw,limit);if(!fit)continue;
       const positions=new Map(),todo=[];let ok=true;
       for(const c of chains) {
-        const a=closestEllipsePoint(fit.model,c.a.original),b=closestEllipsePoint(fit.model,c.b.original);
+        const a=closestEllipsePoint(fit.model,c.a.evidence||c.a.original),b=closestEllipsePoint(fit.model,c.b.evidence||c.b.original);
         for(const [node,q] of [[c.a,a.p],[c.b,b.p]]) {
-          if(dist(node.original,q)>limit||(node.locked&&!same(node.p,q))||node.x===0||node.y===0||node.x===g.w||node.y===g.h){ok=false;break;}
+          if(dist(node.evidence||node.original,q)>limit||(node.locked&&!same(node.p,q))||node.x===0||node.y===0||node.x===g.w||node.y===g.h){ok=false;break;}
           positions.set(node.id,q);
         }
         if(!ok)break;
@@ -1970,6 +2559,64 @@ function createTracer() {
     }
     return count;
   }
+  const junctionContourRoutes=new WeakMap();
+  function junctionContourSamples(g,entry,face,origin) {
+    let routes=junctionContourRoutes.get(g);
+    if(!routes) {
+      const next=new Int32Array(g.chains.length*2).fill(-1),previous=new Int32Array(g.chains.length*2).fill(-1);
+      for(const rings of g.loops)for(const ring of rings)for(let i=0;i<ring.length;i++) {
+        next[ring[i]]=ring[(i+1)%ring.length];previous[ring[i]]=ring[(i+ring.length-1)%ring.length];
+      }
+      routes={next,previous};junctionContourRoutes.set(g,routes);
+    }
+    const first=entry.c.id*2+(entry.c.left===face?1:0),forward=entry.start===(first%2===0),points=[];
+    let edge=first,length=0,previous=null;
+    do {
+      const chain=g.chains[edge>>1],start=forward===(edge%2===0);
+      const source=chain.samples;
+      for(let i=0;i<source.length;i++) {
+        const p=source[start?i:source.length-1-i];if(previous)length+=dist(previous,p);previous=p;
+        if(length>14)break;
+        // A shared lattice endpoint constrains topology but is not an
+        // antialias observation of either adjoining contour arm.
+        if(i===0||i===source.length-1)continue;
+        const distance=dist(p,origin);
+        if(distance>=1.75&&distance<=12)points.push(p);
+      }
+      edge=(forward?routes.next:routes.previous)[edge];
+    } while(edge>=0&&edge!==first&&length<14);
+    return points;
+  }
+  function hasSupportedJunctionCorner(g,a,b,node) {
+    const supports=[];
+    const shared=[a.c.left,a.c.right].find(face=>face>=0&&(face===b.c.left||face===b.c.right));
+    if(shared===undefined)return false;
+    for(const entry of [a,b]) {
+      const observed=junctionContourSamples(g,entry,shared,node.original);
+      const points=observed.filter((p,i)=>!i||!same(p,observed[i-1]));
+      if(points.length<6||dist(points[0],points[points.length-1])<8)return false;
+      const fit=fitLineTLS(points);
+      if(fit.rms>.07||fit.max>.2)return false;
+      // A nearly straight smooth bend can pass a line residual test on each
+      // arm. A coherent quadratic trend is evidence against a concentrated
+      // corner: retain the ordinary smooth fit when that extra degree of
+      // freedom explains the residual and turns the arm measurably.
+      const xy=points.map(p=>({x:(p.x-fit.x)*fit.dx+(p.y-fit.y)*fit.dy,
+        y:-(p.x-fit.x)*fit.dy+(p.y-fit.y)*fit.dx}));
+      const curve=leastSquares(xy.map(p=>[1,p.x,p.x*p.x]),xy.map(p=>p.y),3);
+      if(curve) {
+        const residual=xy.reduce((sum,p)=>sum+sq(p.y-curve[0]-curve[1]*p.x-curve[2]*p.x*p.x),0);
+        const span=Math.max(...xy.map(p=>p.x))-Math.min(...xy.map(p=>p.x));
+        if(Math.abs(2*curve[2]*span)>.02&&fit.rms*fit.rms*points.length>residual*(1+4/(points.length-3)))return false;
+      }
+      const q=points[points.length-1],sign=(q.x-node.x)*fit.dx+(q.y-node.y)*fit.dy>=0?1:-1;
+      supports.push({...fit,dx:fit.dx*sign,dy:fit.dy*sign});
+    }
+    const [left,right]=supports;
+    if(left.dx*right.dx+left.dy*right.dy>=0||Math.abs(left.dx*right.dy-left.dy*right.dx)<.02)return false;
+    const corner=intersection(left,right);
+    return !!corner&&dist(corner,node.original)<=1.25;
+  }
   function installJunctionTangents(g) {
     const incident=new Map();let joined=0;
     for(const c of g.chains)if(!c.freeLoop&&!c.closed&&c.samples.length>=8)for(const [node,start] of [[c.a,true],[c.b,false]]) {
@@ -1978,6 +2625,7 @@ function createTracer() {
       let t;
       if(c.curveGuide){t=segmentTangent(start?c.curveGuide[0]:c.curveGuide[c.curveGuide.length-1],start);if(!start)t={x:-t.x,y:-t.y};}
       else if(c.guide){const q=start?c.guide[1]:c.guide[c.guide.length-2];t=unit(q.x-node.p.x,q.y-node.p.y);}
+      else if(c[start?'junctionTangentA':'junctionTangentB']) {t=c[start?'junctionTangentA':'junctionTangentB'];if(!start)t={x:-t.x,y:-t.y};}
       else t=tangentAt(p,0,Math.min(9,Math.max(3,p.length/3)));
       if(!incident.has(node.id))incident.set(node.id,[]);incident.get(node.id).push({c,start,t,fixed:!!(c.guide||c.curveGuide)});
     }
@@ -1988,6 +2636,7 @@ function createTracer() {
         if(dot<best){best=dot;pair=[a,b];}
       }
       if(!pair)continue;const [a,b]=pair;
+      if(hasSupportedJunctionCorner(g,a,b,a.start?a.c.a:a.c.b))continue;
       if(a.fixed&&b.fixed)continue;
       const t=a.fixed?a.t:b.fixed?{x:-b.t.x,y:-b.t.y}:unit(a.t.x-b.t.x,a.t.y-b.t.y);
       for(const [entry,sign] of [[a,1],[b,-1]])if(!entry.fixed) {
@@ -2119,8 +2768,9 @@ function createTracer() {
     // A long tangent estimate can point across another incident interface at
     // a tight junction. Tightening distance error alone retains that direction.
     // On an implicated chain, constrain only departures outside the original
-    // edge's 90-degree sector, using its first coverage-sample link. Those
-    // links stay in disjoint incident sectors; the full graph is checked again.
+    // edge's 90-degree sector. Usually the first coverage link supplies that
+    // direction. When incident observations nearly coincide, use the central
+    // lattice direction to separate their tangents. Check the full graph again.
     if(!exact&&!c.freeLoop&&c.retry&&c.segments?.length) {
       for(const start of [true,false]) {
         const node=start?c.a:c.b;if(node.out.length<3)continue;
@@ -2128,8 +2778,9 @@ function createTracer() {
         const source=unit(b.x-a.x,b.y-a.y),segment=c.segments[start?0:c.segments.length-1];
         const old=segmentTangent(segment,start),sign=start?1:-1;
         if(sign*(old.x*source.x+old.y*source.y)<Math.abs(old.x*source.y-old.y*source.x)) {
-          const n=p.length-1,a=p[start?0:n-1],b=p[start?1:n];
-          c[start?'repairTangentA':'repairTangentB']=unit(b.x-a.x,b.y-a.y);
+          const last=p.length-1,a=p[start?0:last-1],b=p[start?1:last];
+          const coverage=unit(b.x-a.x,b.y-a.y);
+          c[start?'repairTangentA':'repairTangentB']=node.crowdedCoverage?(start?source:{x:-source.x,y:-source.y}):coverage;
         }
       }
     }
@@ -2155,7 +2806,11 @@ function createTracer() {
         }
       }
     } else if(c.closed)c.segments=fitClosed(p,tol,false,preserveStraight,c.repairTangentA,c.repairTangentB);
-    else c.segments=fitOpen(p,tol,c.repairTangentA||c.tangentA,c.repairTangentB||c.tangentB,preserveStraight);
+    else {
+      const ta=c.repairTangentA||c.tangentA,tb=c.repairTangentB||c.tangentB;
+      const retained=(c.junctionOriginalA||c.junctionOriginalB)&&fitJunctionBranch(p,c,tol,ta,tb,preserveStraight);
+      c.segments=retained||fitOpen(p,tol,ta,tb,preserveStraight);
+    }
     if(!exact&&!c.primitive&&!c.guide&&!c.curveGuide)c.segments=repairSpanCrossings(p,c.segments,tol);
     c.flatTolerance=.0125;
     c.flat=flatten(c.segments,c.flatTolerance);
@@ -2183,12 +2838,544 @@ function createTracer() {
       }
     }
   }
+  const jointOwnershipIndexes=new WeakMap();
+  function createJointOwnershipValidator(g,faces) {
+    let index=jointOwnershipIndexes.get(faces);
+    if(!index) {
+      const points=[];
+      for(const face of faces)for(const p of [face.witness,...(face.probes||[])])points.push({id:points.length,p,face:face.id});
+      const build=items=>{
+        if(!items.length)return null;
+        let minX=Infinity,minY=Infinity,maxX=-Infinity,maxY=-Infinity;
+        for(const {p} of items){minX=Math.min(minX,p.x);minY=Math.min(minY,p.y);maxX=Math.max(maxX,p.x);maxY=Math.max(maxY,p.y);}
+        if(items.length<=16)return {minX,minY,maxX,maxY,items};
+        const axis=maxX-minX>=maxY-minY?'x':'y';items.sort((a,b)=>a.p[axis]-b.p[axis]);
+        const middle=items.length>>1;
+        return {minX,minY,maxX,maxY,left:build(items.slice(0,middle)),right:build(items.slice(middle))};
+      };
+      index=build(points);jointOwnershipIndexes.set(faces,index);
+    }
+    const collect=(node,box,points)=>{
+      if(!node||node.maxX<box.minX||node.minX>box.maxX||node.maxY<box.minY||node.minY>box.maxY)return;
+      if(node.items) {
+        for(const item of node.items){const p=item.p;if(p.x>=box.minX&&p.x<=box.maxX&&p.y>=box.minY&&p.y<=box.maxY)points.set(item.id,item);}
+      } else {collect(node.left,box,points);collect(node.right,box,points);}
+    };
+    // Cache exact per-ring area and points. Recompute complete affected rings
+    // with the existing arithmetic, rather than accumulating area deltas that
+    // could change the sign of a nearly collapsed face through cancellation.
+    const records=[],rings=faces.map(()=>[]),route=new Int32Array(g.chains.length*2).fill(-1);
+    for(const face of faces)for(let ring=0;ring<g.loops[face.id].length;ring++) {
+      const edges=g.loops[face.id][ring],points=ringPoints(edges,g.chains,'flat'),id=records.length;
+      records.push({id,face:face.id,ring,edges,points,area:area(points),raw:null});rings[face.id].push(id);
+      for(const edge of edges)route[edge]=id;
+    }
+    const updateRings=replacements=>{
+      const affected=new Set(),chains=g.chains.slice();
+      for(const [id,c] of replacements) {
+        chains[id]=c;
+        for(const half of [id*2,id*2+1])if(route[half]>=0)affected.add(route[half]);
+      }
+      const updates=new Map();
+      for(const id of affected){const points=ringPoints(records[id].edges,chains,'flat');updates.set(id,{points,area:area(points)});}
+      return {updates,chains};
+    };
+    let last=null;
+    const check=replacements=>{
+      const {updates,chains}=updateRings(replacements),changed=[],points=new Map(),bad=new Set();
+      last={replacements,updates};
+      const affectedFaces=new Set([...updates.keys()].map(id=>records[id].face));
+      for(const face of affectedFaces) {
+        const signed=rings[face].reduce((sum,id)=>sum+(updates.get(id)||records[id]).area,0);
+        if(signed<=1e-8)for(const id of rings[face])for(const edge of records[id].edges)bad.add(edge>>1);
+      }
+      for(const [id,trial] of replacements) {
+        const old=g.chains[id];if(old===trial||old.flat===trial.flat)continue;
+        const box={minX:Infinity,minY:Infinity,maxX:-Infinity,maxY:-Infinity};
+        for(const path of [old.flat,trial.flat])for(const p of path){box.minX=Math.min(box.minX,p.x);box.minY=Math.min(box.minY,p.y);box.maxX=Math.max(box.maxX,p.x);box.maxY=Math.max(box.maxY,p.y);}
+        changed.push({old,trial});collect(index,box,points);
+      }
+      for(const {p,face:owner} of points.values()) {
+        const parity=new Set();
+        // Use the same direction as each face ring. Summed open-chain crossing
+        // changes equal the ring's parity change: endpoint connectors cancel
+        // across the complete replacement set. Evaluate every changed chain at
+        // each queried point, including chains whose own bounds exclude it, so
+        // those cancellations are retained at moved junctions.
+        for(const {old,trial} of changed)for(const [face,reversed] of [[old.right,false],[old.left,true]]) {
+          if(face<0||inside(p,old.flat,reversed)===inside(p,trial.flat,reversed))continue;
+          if(parity.has(face))parity.delete(face);else parity.add(face);
+        }
+        if(!parity.size)continue;
+        const owners=new Set([owner]);
+        for(const face of parity){if(owners.has(face))owners.delete(face);else owners.add(face);}
+        // Match the full validator's raw-band attribution, including unchanged
+        // interfaces in a loop. This preserves its ranked-alternative decisions.
+        let found=false;
+        for(const face of new Set([owner,...[...owners].sort((a,b)=>a-b)]))for(const id of rings[face]) {
+          const record=records[id],candidate=(updates.get(id)||record).points;
+          record.raw??=g.rawRings?.[face]?.[record.ring]||ringPoints(record.edges,g.chains);
+          if(inside(p,candidate)===inside(p,record.raw))continue;
+          let localized=false;
+          for(const edge of record.edges) {
+            const c=chains[edge>>1];if(insideSwept(p,c.raw,c.flat)){bad.add(c.id);localized=true;}
+          }
+          if(!localized)for(const edge of record.edges)bad.add(edge>>1);
+          found=true;
+        }
+        if(!found)for(const id of rings[owner])for(const edge of records[id].edges)bad.add(edge>>1);
+      }
+      return {ok:bad.size===0,bad,checkedPoints:points.size};
+    };
+    return {
+      validate:check,
+      commit(replacements) {
+        const updates=last?.replacements===replacements?last.updates:updateRings(replacements).updates;
+        for(const [id,value] of updates){records[id].points=value.points;records[id].area=value.area;}
+        last=null;
+      },
+    };
+  }
+  function createJointFitBatch(g,faces) {
+    // Proposals retain their own chain and node objects until the complete
+    // graph validates. Disjoint batches avoid repeating global ownership and
+    // intersection work for every local fit; a rejected fit never mutates g.
+    // Call prepare before reading affected chains. A moved node's proposal
+    // includes all incident chains with one shared trial node object.
+    let pending=[],pendingIds=new Set(),accepted=0,intersections=null,ownership=null;
+    function flush() {
+      let remaining=pending;
+      pending=[];pendingIds=new Set();
+      while(remaining.length) {
+        const replacements=new Map();
+        for(const proposal of remaining)for(const [id,c] of proposal.replacements)replacements.set(id,c);
+        const candidate={...g,chains:g.chains.map(c=>replacements.get(c.id)||c)};
+        // Refinement mutates chains. Keep it disabled for isolated proposals;
+        // unresolved proximity is a rejection under the existing graph gates.
+        intersections??=createIntersectionValidator(g);
+        ownership??=createJointOwnershipValidator(g,faces);
+        const validation=validate(candidate,faces,false,false,{intersections:intersections.validate(replacements),ownership:ownership.validate(replacements)});
+        if(validation.ok) {
+          for(const proposal of remaining)for(const [id,p] of proposal.positions)g.nodes.get(id).p=p;
+          for(const [id,c] of replacements) {
+            c.a=g.nodes.get(c.a.id);c.b=g.nodes.get(c.b.id);g.chains[id]=c;
+          }
+          intersections.commit(replacements);
+          ownership.commit(replacements);
+          accepted+=remaining.length;
+          return;
+        }
+        const survivors=[];let advanced=false;
+        for(const proposal of remaining) {
+          if(![...proposal.replacements.keys()].some(id=>validation.bad.has(id))) {survivors.push(proposal);continue;}
+          advanced=true;
+          const alternative=proposal.next?.();
+          if(alternative) {
+            for(const id of alternative.replacements.keys())if(!proposal.ids.has(id))throw Error('Joint-fit alternative exceeds reserved chains');
+            survivors.push({...alternative,next:proposal.next,ids:proposal.ids});
+          }
+        }
+        // A retry consumes at least one finite ranked recipe or drops an
+        // exhausted proposal. Unattributed failure keeps the accepted graph.
+        if(!advanced)return;
+        remaining=survivors;
+      }
+    }
+    return {
+      prepare(ids) {
+        for(const id of ids)if(pendingIds.has(id)){flush();break;}
+      },
+      submit(replacements,positions=new Map(),next=null,ids=replacements.keys()) {
+        const reserved=new Set(ids);
+        for(const id of replacements.keys())if(!reserved.has(id))throw Error('Joint-fit proposal exceeds reserved chains');
+        for(const id of reserved)if(pendingIds.has(id))throw Error('Overlapping joint-fit proposals');
+        pending.push({replacements,positions,next,ids:reserved});
+        for(const id of reserved)pendingIds.add(id);
+        if(pending.length===16)flush();
+      },
+      flush,
+      get accepted(){return accepted;},
+    };
+  }
+
+  function fitSharedStraightJunctions(g,faces,tol) {
+    // Use independently supported straight sample spans to propose a line through a
+    // short shared chain. This changes fitted positions only: source samples
+    // and every incident chain's existing distance/clearance budget stay fixed.
+    const incident=new Map();
+    for(const c of g.chains)if(!c.freeLoop&&!c.closed)for(const [node,start] of [[c.a,true],[c.b,false]]) {
+      if(!incident.has(node.id))incident.set(node.id,[]);
+      incident.get(node.id).push({c,start,node});
+    }
+    const edited=new Set(),batch=createJointFitBatch(g,faces);
+    for(const initial of g.chains.slice()) {
+      if(initial.freeLoop||initial.closed)continue;
+      const affectedIds=new Set();
+      for(const node of [initial.a,initial.b])for(const entry of incident.get(node.id)||[])affectedIds.add(entry.c.id);
+      batch.prepare(affectedIds);
+      const bridge=g.chains[initial.id];
+      if(bridge.freeLoop||bridge.closed||bridge.exact||bridge.guide||bridge.curveGuide||dist(bridge.a.p,bridge.b.p)<2||dist(bridge.a.p,bridge.b.p)>12)continue;
+      const nodes=[bridge.a,bridge.b];
+      if(nodes.some(n=>n.locked||edited.has(n.id)||(incident.get(n.id)||[]).length!==3))continue;
+      for(const shared of [bridge.left,bridge.right]) {
+        if(shared<0)continue;
+        const neighbors=nodes.map(node=>(incident.get(node.id)||[]).map(e=>({...e,c:g.chains[e.c.id]})).filter(e=>e.c!==bridge&&(e.c.left===shared||e.c.right===shared)));
+        if(neighbors.some(entries=>entries.length!==1))continue;
+        const entries=neighbors.map(entries=>entries[0]);
+        if(entries.some(e=>e.c.exact||e.c.guide||e.c.curveGuide))continue;
+        const supports=entries.map(e=>straightSpans(e.c.samples,Math.min(tol,e.c.fitTolerance),null,null)
+          .filter(span=>Math.min(dist(span.segment.a,e.node.p),dist(span.segment.b,e.node.p))<=3)
+          .sort((a,b)=>Math.min(dist(a.segment.a,e.node.p),dist(a.segment.b,e.node.p))-Math.min(dist(b.segment.a,e.node.p),dist(b.segment.b,e.node.p)))[0]);
+        if(supports.some(s=>!s))continue;
+        // Leave source evidence for the remote terminal when its established
+        // tangent conflicts with a support that otherwise reaches that node.
+        // The remaining prefix/suffix is fitted afresh with both directions.
+        for(let i=0;i<entries.length;i++) {
+          const e=entries[i],span=supports[i],c=e.c;
+          const remote=segmentTangent(c.segments[e.start?c.segments.length-1:0],!e.start);
+          if(!remote||tangentsAgree(span.segment,e.start?null:remote,e.start?remote:null))continue;
+          const last=c.samples.length-1,direction=segmentTangent(span.segment);
+          if(e.start?span.hi!==last:span.lo!==0)continue;
+          const project=p=>{const t=(p.x-span.segment.a.x)*direction.x+(p.y-span.segment.a.y)*direction.y;return point(span.segment.a.x+t*direction.x,span.segment.a.y+t*direction.y);};
+          if(e.start) {
+            while(span.hi>span.lo&&dist(c.samples[span.hi],c.samples[last])<3)span.hi--;
+            span.segment=line(span.segment.a,project(c.samples[span.hi]));
+          } else {
+            while(span.lo<span.hi&&dist(c.samples[span.lo],c.samples[0])<3)span.lo++;
+            span.segment=line(project(c.samples[span.lo]),span.segment.b);
+          }
+        }
+        if(supports.some(span=>dist(span.segment.a,span.segment.b)<12))continue;
+        const direction=unit(bridge.b.p.x-bridge.a.p.x,bridge.b.p.y-bridge.a.p.y);
+        const directions=supports.map(span=>{const d=segmentTangent(span.segment);return d.x*direction.x+d.y*direction.y>=0?d:{x:-d.x,y:-d.y};});
+        if(directions[0].x*directions[1].x+directions[0].y*directions[1].y<Math.cos(.02))continue;
+        const existing=bridge.segments.concat(...entries.map(e=>e.c.segments.filter(s=>Math.min(dist(s.a,e.node.p),dist(s.b,e.node.p))<=3)));
+        if(existing.every(s=>s.type==='L'&&Math.abs(segmentTangent(s).x*directions[0].x+segmentTangent(s).y*directions[0].y)>=Math.cos(.02)))continue;
+        const evidence=[],fitting=[];
+        for(const e of entries) {
+          const points=e.start?e.c.samples:e.c.samples.slice().reverse(),limit=Math.min(tol,e.c.fitTolerance);
+          for(const p of points) {
+            const d=dist(p,e.node.p);if(d>8)break;
+            evidence.push({p,limit});if(d>=1.75)fitting.push(p);
+          }
+        }
+        if(fitting.length<8)continue;
+        const model=fitLineTLS(fitting);
+        if(model.rms>.1||model.max>.2)continue;
+        const weights=supports.map(span=>dist(span.segment.a,span.segment.b));
+        const tangent=unit(directions.reduce((sum,d,i)=>sum+d.x*weights[i],0),directions.reduce((sum,d,i)=>sum+d.y*weights[i],0));
+        if(directions.some(d=>d.x*tangent.x+d.y*tangent.y<Math.cos(.02)))continue;
+        const normal={x:-tangent.y,y:tangent.x},distance=p=>(p.x-model.x)*normal.x+(p.y-model.y)*normal.y;
+        for(const p of bridge.samples)evidence.push({p,limit:Math.min(tol,bridge.fitTolerance)});
+        for(const node of nodes)evidence.push({p:node.p,limit:Math.min(tol,...incident.get(node.id).map(e=>g.chains[e.c.id].fitTolerance))});
+        // The feasible offset interval accounts for each chain's own budget.
+        // A least-squares line alone may miss a lattice endpoint that a nearby
+        // parallel line can fit without spending any additional tolerance.
+        let lower=-Infinity,upper=Infinity;
+        for(const {p,limit} of evidence){const d=distance(p);lower=Math.max(lower,d-limit+1e-4);upper=Math.min(upper,d+limit-1e-4);}
+        if(lower>upper)continue;
+        const offset=clamp(0,lower,upper),positions=new Map(nodes.map(node=>{
+          const d=distance(node.p)-offset;return [node.id,point(node.p.x-d*normal.x,node.p.y-d*normal.y)];
+        }));
+        if(nodes.every(n=>dist(n.p,positions.get(n.id))<.01))continue;
+        // Reuse one trial node object across its incident chains, just as the
+        // planar graph does. Unchanged nodes retain their object identity.
+        const trialNodes=new Map(nodes.map(node=>[node.id,{...node,p:positions.get(node.id)}]));
+        const affected=new Map();
+        for(const node of nodes)for(const entry of incident.get(node.id))affected.set(entry.c.id,g.chains[entry.c.id]);
+        const selected=new Set([bridge.id,...entries.map(e=>e.c.id)]),replacements=new Map();let ok=true;
+        for(const c of affected.values()) {
+          const trial={...c,a:trialNodes.get(c.a.id)||c.a,b:trialNodes.get(c.b.id)||c.b,detailTolerance:Math.min(tol,c.fitTolerance)};
+          if(!positions.has(c.a.id))trial.repairTangentA=segmentTangent(c.segments[0],true);
+          if(!positions.has(c.b.id))trial.repairTangentB=segmentTangent(c.segments[c.segments.length-1],false);
+          for(const [node,start] of [[c.a,true],[c.b,false]])if(positions.has(node.id)) {
+            const key=start?'tangentA':'tangentB',repair=start?'repairTangentA':'repairTangentB';trial[repair]=null;
+            if(selected.has(c.id)) {
+              const q=sampleOffset(c.samples,start?0:c.samples.length-1,start?3:-3,false),p=positions.get(node.id);
+              const sign=(q.x-p.x)*tangent.x+(q.y-p.y)*tangent.y>=0?1:-1;
+              trial[key]={x:tangent.x*sign*(start?1:-1),y:tangent.y*sign*(start?1:-1)};
+            } else {trial[key]=null;trial[start?'junctionOriginalA':'junctionOriginalB']=node.p;}
+          }
+          const neighbor=entries.findIndex(e=>e.c.id===c.id);
+          if(neighbor>=0) {
+            const entry=entries[neighbor],span=supports[neighbor],budget=Math.min(tol,c.fitTolerance);
+            if(entry.start) {
+              const straight=line(trial.a.p,span.segment.b),rest=c.samples.slice(span.hi);
+              rest[0]=straight.b;rest[rest.length-1]=trial.b.p;
+              const fitted=rest.length>1?fitOpen(rest,budget,segmentTangent(straight),trial.repairTangentB||trial.tangentB,true):[];
+              if(fitted.length&&!tangentsAgree(fitted[0],segmentTangent(straight),null)){ok=false;break;}
+              trial.segments=[straight,...fitted];
+            } else {
+              const straight=line(span.segment.a,trial.b.p),rest=c.samples.slice(0,span.lo+1);
+              rest[0]=trial.a.p;rest[rest.length-1]=straight.a;
+              const fitted=rest.length>1?fitOpen(rest,budget,trial.repairTangentA||trial.tangentA,segmentTangent(straight),true):[];
+              if(fitted.length&&!tangentsAgree(fitted[fitted.length-1],null,segmentTangent(straight))){ok=false;break;}
+              trial.segments=[...fitted,straight];
+            }
+            trial.exact=false;trial.sampleFallback=false;trial.fitTolerance=budget;
+            trial.flat=flatten(trial.segments,trial.flatTolerance);
+          } else if(c.id===bridge.id) {
+            trial.segments=[line(trial.a.p,trial.b.p)];trial.flat=flatten(trial.segments,trial.flatTolerance);
+            trial.exact=false;trial.sampleFallback=false;
+          } else fitChain(trial,tol);
+          if(selected.has(c.id)) {
+            // Retain the fitted terminal directions, including the small
+            // residual difference allowed between the two source supports.
+            // A fixed remote junction may prevent exact collinearity.
+            for(const [node,start] of [[c.a,true],[c.b,false]])if(positions.has(node.id)) {
+              trial[start?'tangentA':'tangentB']=segmentTangent(trial.segments[start?0:trial.segments.length-1],start);
+            }
+            trial.sharedLineFit=true;
+          }
+          if(!same(trial.segments[0].a,trial.a.p)||!same(trial.segments[trial.segments.length-1].b,trial.b.p)||
+            trial.segments.some((segment,i)=>i&&!same(trial.segments[i-1].b,segment.a))){ok=false;break;}
+          if(!positions.has(c.a.id)&&!tangentsAgree(trial.segments[0],segmentTangent(c.segments[0],true),null)||
+            !positions.has(c.b.id)&&!tangentsAgree(trial.segments[trial.segments.length-1],null,segmentTangent(c.segments[c.segments.length-1],false))){ok=false;break;}
+          if(trial.exact||trial.sampleFallback||!bidirectionalError(c.samples,trial.flat,Math.min(tol,c.fitTolerance))||!clearancePreserved(c.samples,trial.flat,Math.min(tol,c.fitTolerance))){ok=false;break;}
+          replacements.set(c.id,trial);
+        }
+        if(!ok)continue;
+        const short=replacements.get(bridge.id);
+        if(short.segments.some(s=>s.type!=='L'||!tangentsAgree(s,tangent,tangent)))continue;
+        batch.submit(replacements,positions);
+        for(const node of nodes)edited.add(node.id);
+        break;
+      }
+    }
+    batch.flush();return batch.accepted;
+  }
+
+  function prepareJunctionTerminal(c,start,node) {
+    // This split and its source window are independent of the trial tangent.
+    // Retain them once while evaluating all candidate angles at this node.
+    const original=start?c.segments:c.segments.slice().reverse().map(reverse),suffix=[];
+    let length=0,anchor=null;
+    const interpolate=(a,b,t)=>point(a.x+(b.x-a.x)*t,a.y+(b.y-a.y)*t);
+    for(let index=0;index<original.length;index++) {
+      const s=original[index];
+      if(!['L','C','A'].includes(s.type))return null;
+      const samples=s.type==='L'?[s.a,s.b]:Array.from({length:33},(_,i)=>s.type==='C'?cubicPoint(s,i/32):ellipsePoint(s,s.start+s.delta*i/32));
+      let t=1;
+      for(let i=1;i<samples.length;i++) {
+        const step=dist(samples[i-1],samples[i]);
+        if(length+step>=8) {t=(i-1+(8-length)/step)/(samples.length-1);length=8;break;}
+        length+=step;
+      }
+      if(t<1) {
+        if(s.type==='L') {
+          anchor=interpolate(s.a,s.b,t);suffix.push(line(anchor,s.b));
+        } else if(s.type==='A') {
+          const angle=s.start+s.delta*t;anchor=ellipsePoint(s,angle);
+          suffix.push({...s,a:anchor,start:angle,delta:s.delta*(1-t),large:Math.abs(s.delta*(1-t))>Math.PI?1:0});
+        } else {
+          const a=interpolate(s.a,s.c1,t),b=interpolate(s.c1,s.c2,t),d=interpolate(s.c2,s.b,t);
+          const e=interpolate(a,b,t),f=interpolate(b,d,t);anchor=interpolate(e,f,t);
+          suffix.push({type:'C',a:anchor,c1:f,c2:d,b:s.b});
+        }
+        suffix.push(...original.slice(index+1));break;
+      }
+      anchor=s.b;
+      if(length>=8||index===original.length-1){suffix.push(...original.slice(index+1));break;}
+    }
+    const source=start?c.samples:c.samples.slice().reverse();
+    let cut=source.length-1;
+    if(suffix.length) {
+      // Match the first contiguous source encounter with this fitted anchor.
+      // A remote return may pass even closer to it; including that detour in a
+      // local prefix would discard the original contour correspondence.
+      const allowance=c.fitTolerance+(c.flatTolerance??.0125);
+      let best=Infinity,entered=false;
+      for(let i=1;i<source.length;i++) {
+        const distance=segmentDistance(anchor,source[i-1],source[i]);
+        if(distance>allowance){if(entered)break;continue;}
+        entered=true;
+        if(distance<best){best=distance;cut=i;}
+      }
+      if(!entered)return null;
+    }
+    const points=source.slice(0,cut);points[0]=original[0].a;points.push(anchor);
+    const spliceTangent=suffix.length?segmentTangent(suffix[0],true):segmentTangent(original[original.length-1],false);
+    const otherTangent=segmentTangent(c.segments[start?c.segments.length-1:0],!start);
+    const scoringSamples=c.samples.filter(p=>dist(p,node)<=8);
+    return {c,start,points,suffix,spliceTangent,otherTangent,scoringSamples};
+  }
+  function fitJunctionTerminal(prepared,tangent,tol) {
+    const {c,start,points,suffix,spliceTangent:tb}=prepared;
+    const ta=start?tangent:{x:-tangent.x,y:-tangent.y};
+    const fitted=fitOpen(points,tol,ta,tb,c.preserveStraight);
+    if(!fitted.length||!tangentsAgree(fitted[0],ta,null)||!tangentsAgree(fitted[fitted.length-1],null,tb))return null;
+    const segments=fitted.concat(suffix),trial={...c,segments:start?segments:segments.reverse().map(reverse),primitive:null};
+    trial[start?'tangentA':'tangentB']=tangent;trial[start?'repairTangentA':'repairTangentB']=null;
+    trial.flat=flatten(trial.segments,.0125);trial.flatTolerance=.0125;
+    return trial;
+  }
+  function junctionNormalPosition(g,a,b,node,budget) {
+    const shared=[a.c.left,a.c.right].find(face=>face>=0&&(face===b.c.left||face===b.c.right));
+    if(shared===undefined)return null;
+    const points=[];
+    for(const entry of [a,b]) {
+      const support=junctionContourSamples(g,entry,shared,node.p);
+      if(support.length<6||Math.max(...support.map(p=>dist(p,node.p)))<10)return null;
+      points.push(...support);
+    }
+    const u=unit(a.direction.x-b.direction.x,a.direction.y-b.direction.y),v={x:-u.y,y:u.x};
+    const coordinates=points.map(p=>({x:(p.x-node.p.x)*u.x+(p.y-node.p.y)*u.y,y:(p.x-node.p.x)*v.x+(p.y-node.p.y)*v.y}));
+    const q=leastSquares(coordinates.map(p=>[1,p.x,p.x*p.x]),coordinates.map(p=>p.y),3);
+    if(!q)return null;
+    const errors=coordinates.map(p=>Math.abs(p.y-q[0]-q[1]*p.x-q[2]*p.x*p.x));
+    if(Math.max(...errors)>.2||Math.sqrt(errors.reduce((s,e)=>s+e*e,0)/errors.length)>.08)return null;
+    const tangent=unit(u.x+q[1]*v.x,u.y+q[1]*v.y),normal={x:-tangent.y,y:tangent.x};
+    const shift=clamp(q[0]/Math.sqrt(1+q[1]*q[1]),-budget,budget),position=point(node.p.x+normal.x*shift,node.p.y+normal.y*shift);
+    return dist(position,node.p)<=budget+1e-9&&!same(position,node.p)?position:null;
+  }
+  function transportJunctionTerminal(e,node) {
+    const c=e.c,index=e.start?0:c.segments.length-1,old=c.segments[index],s={...old};
+    if(s.type!=='L'&&s.type!=='C')return null;
+    const key=e.start?'a':'b',from=s[key],to=node.p;s[key]=to;
+    if(s.type==='C') {
+      const control=e.start?'c1':'c2',p=s[control];s[control]=point(p.x+to.x-from.x,p.y+to.y-from.y);
+    }
+    // Translating a cubic's first control retains its far tangent. A terminal
+    // line has no control to translate, so its new direction also changes the
+    // splice into the untouched branch. Do not create or sharpen that corner.
+    const adjacent=c.segments[index+(e.start?1:-1)];
+    if(adjacent) {
+      const neighbor=segmentTangent(adjacent,e.start),before=segmentTangent(old,!e.start),after=segmentTangent(s,!e.start);
+      if(after.x*neighbor.x+after.y*neighbor.y<before.x*neighbor.x+before.y*neighbor.y-1e-8)return null;
+    }
+    const segments=c.segments.slice();segments[index]=s;
+    const trial={...c,segments,primitive:null,[e.start?'a':'b']:node};
+    trial.flat=flatten(segments,.0125);trial.flatTolerance=.0125;
+    const other=segmentTangent(c.segments[e.start?c.segments.length-1:0],!e.start);
+    if(!tangentsAgree(trial.segments[e.start?trial.segments.length-1:0],e.start?null:other,e.start?other:null))return null;
+    return trial;
+  }
+  function fitSharedSmoothJunctions(g,faces,tol) {
+    const incident=new Map();
+    for(const c of g.chains)if(!c.freeLoop&&!c.closed)for(const [node,start] of [[c.a,true],[c.b,false]]) {
+      if(!incident.has(node.id))incident.set(node.id,[]);
+      incident.get(node.id).push({id:c.id,start,node});
+    }
+    const batch=createJointFitBatch(g,faces);
+    const outward=(c,start)=>{
+      const t=segmentTangent(c.segments[start?0:c.segments.length-1],start);
+      return start?t:{x:-t.x,y:-t.y};
+    };
+    for(const entries of incident.values()) {
+      if(entries.length!==3)continue;
+      batch.prepare(entries.map(e=>e.id));
+      const node=entries[0].node;
+      if(node.locked)continue;
+      const arms=entries.map(e=>{
+        const c=g.chains[e.id],points=e.start?c.samples:c.samples.slice().reverse();
+        const q=sampleOffset(points,0,6,false),extent=dist(q,node.p);
+        return {...e,c,points,extent,direction:unit(q.x-node.p.x,q.y-node.p.y)};
+      });
+      if(arms.some(e=>e.c.exact||e.c.sampleFallback||e.c.guide||e.c.curveGuide||e.c.sharedLineFit))continue;
+      let pair=null,best=-.95;
+      for(let i=0;i<arms.length;i++)for(let j=i+1;j<arms.length;j++) {
+        const a=arms[i],b=arms[j],dot=a.direction.x*b.direction.x+a.direction.y*b.direction.y;
+        if(a.extent>=3&&b.extent>=3&&dot<best){best=dot;pair=[a,b];}
+      }
+      if(!pair)continue;
+      const [a,b]=pair,ta=outward(a.c,a.start),tb=outward(b.c,b.start);
+      if(hasSupportedJunctionCorner(g,a,b,node))continue;
+      const nearTurn=e=>e.c.segments.some((s,i)=>i&&dist(s.a,node.p)<3&&
+        segmentTangent(e.c.segments[i-1],false).x*segmentTangent(s,true).x+
+        segmentTangent(e.c.segments[i-1],false).y*segmentTangent(s,true).y<Math.cos(.08));
+      if(ta.x*tb.x+ta.y*tb.y<-Math.cos(.08)&&!nearTurn(a)&&!nearTurn(b))continue;
+      const local=e=>{
+        const out=[];for(const p of e.points){out.push(p);if(dist(p,node.p)>=8)break;}return out;
+      };
+      const left=local(a).reverse(),right=local(b),source=left.concat(right.slice(1));
+      const limit=Math.min(tol,a.c.fitTolerance,b.c.fitTolerance);
+      if(findCorners(source,false,limit).some(i=>dist(source[i],node.p)<3))continue;
+      const seeds=[];
+      for(const e of pair.sort((u,v)=>u.c.fitTolerance-v.c.fitTolerance)) {
+        const sign=e===a?1:-1,t=outward(e.c,e.start);
+        seeds.push(Math.atan2(t.y*sign,t.x*sign));
+        const supplied=e.c[e.start?'tangentA':'tangentB'];
+        if(supplied)seeds.push(Math.atan2(supplied.y*sign*(e.start?1:-1),supplied.x*sign*(e.start?1:-1)));
+      }
+      seeds.push(Math.atan2(a.direction.y-b.direction.y,a.direction.x-b.direction.x));
+      const angles=[];
+      for(const step of [0,.025,-.025,.05,-.05,.075,-.075,.1,-.1,.125,-.125,.15,-.15])for(const seed of seeds) {
+        const angle=seed+step;
+        if(!angles.some(previous=>Math.abs(Math.atan2(Math.sin(angle-previous),Math.cos(angle-previous)))<.005))angles.push(angle);
+      }
+      for(const e of [a,b])e.terminal=prepareJunctionTerminal(e.c,e.start,node.p);
+      if(!a.terminal||!b.terminal)continue;
+      const third=arms.find(e=>e!==a&&e!==b),positions=[node.p];
+      const position=junctionNormalPosition(g,a,b,node,Math.min(tol,...arms.map(e=>e.c.fitTolerance)));
+      if(position)positions.unshift(position);
+      const materialize=(position,angle)=>{
+        const tangent={x:Math.cos(angle),y:Math.sin(angle)},replacements=new Map(),moved=!same(position,node.p),trialNode=moved?{...node,p:position}:node;let ok=true;
+        if(moved) {
+          const branch=transportJunctionTerminal(third,trialNode),limit=Math.min(tol,third.c.fitTolerance);
+          if(!branch||!bidirectionalError(third.c.samples,branch.flat,limit)||!clearancePreserved(third.c.samples,branch.flat,limit))return null;
+          replacements.set(third.id,branch);
+        }
+        for(const e of [a,b]) {
+          const sign=(e===a?1:-1)*(e.start?1:-1),constraint={x:tangent.x*sign,y:tangent.y*sign};
+          const prepared=moved?{...e.terminal,c:{...e.c,[e.start?'a':'b']:trialNode},points:[position,...e.terminal.points.slice(1)]}:e.terminal;
+          const trial=fitJunctionTerminal(prepared,constraint,Math.min(tol,e.c.fitTolerance));
+          if(!trial){ok=false;break;}
+          const other=e.terminal.otherTangent;
+          const terminal=trial.segments[e.start?0:trial.segments.length-1];
+          if(trial.exact||trial.sampleFallback||!tangentsAgree(terminal,e.start?constraint:null,e.start?null:constraint)||
+            !tangentsAgree(trial.segments[e.start?trial.segments.length-1:0],e.start?null:other,e.start?other:null)||
+            !bidirectionalError(e.c.samples,trial.flat,Math.min(tol,e.c.fitTolerance))||!clearancePreserved(e.c.samples,trial.flat,Math.min(tol,e.c.fitTolerance))) {ok=false;break;}
+          for(let i=1;i<trial.segments.length;i++)if(
+            segmentTangent(trial.segments[i-1],false).x*segmentTangent(trial.segments[i],true).x+
+            segmentTangent(trial.segments[i-1],false).y*segmentTangent(trial.segments[i],true).y<Math.cos(.08)) {
+            const p=trial.segments[i].a;
+            const turn=segmentTangent(trial.segments[i-1],false).x*segmentTangent(trial.segments[i],true).x+
+              segmentTangent(trial.segments[i-1],false).y*segmentTangent(trial.segments[i],true).y;
+            const oldCorner=e.c.segments.some((s,j)=>j&&dist(s.a,p)<2&&
+              segmentTangent(e.c.segments[j-1],false).x*segmentTangent(s,true).x+
+              segmentTangent(e.c.segments[j-1],false).y*segmentTangent(s,true).y<=turn+1e-8);
+            if(dist(p,node.p)<8||!oldCorner){ok=false;break;}
+          }
+          if(!ok)break;
+          replacements.set(e.id,trial);
+        }
+        if(!ok)return null;
+        let score=0;
+        for(const e of [a,b]) {
+          const trial=replacements.get(e.id),points=e.terminal.scoringSamples;
+          score+=points.reduce((sum,p)=>sum+sq(nearestPolyline(p,trial.flat)),0)/points.length;
+        }
+        return {replacements,score,positions:moved?new Map([[node.id,trialNode.p]]):new Map()};
+      };
+      // Keep only ranked recipes while batches are pending. Full trial chains
+      // are materialized lazily, one alternative per node at a time.
+      const recipes=[];
+      for(const position of positions)for(const angle of angles) {
+        const proposal=materialize(position,angle);
+        if(proposal)recipes.push({position,angle,score:proposal.score});
+      }
+      recipes.sort((a,b)=>a.score-b.score);
+      let cursor=0;
+      const next=()=>{
+        while(cursor<recipes.length) {
+          const recipe=recipes[cursor++],proposal=materialize(recipe.position,recipe.angle);
+          if(proposal)return proposal;
+        }
+        return null;
+      };
+      const first=next();
+      if(first)batch.submit(first.replacements,first.positions,next,entries.map(e=>e.id));
+
+    }
+    batch.flush();return batch.accepted;
+  }
+
   function fitGraph(g,faces,tol,guides=true,exact=false) {
-    for(const n of g.nodes.values()){n.p=n.original;n.locked=false;}
+    for(const n of g.nodes.values()){n.p=exact?n.original:n.evidence||n.original;n.locked=false;}
     for(const c of g.chains){
       c.guide=null;c.curveGuide=null;c.guideKind=null;c.primitive=null;c.retry=0;c.tangentA=null;c.tangentB=null;c.repairTangentA=null;c.repairTangentB=null;
       c.detailTolerance=tol;
-      c.preserveStraight=false;
+      c.preserveStraight=g.preserveDetails&&!exact&&c.samples!==c.raw;
       if(g.preserveDetails&&!exact) {
         // Opposite boundaries can each consume their error allowance. Limit
         // visible width changes as well as preventing an outline from closing.
@@ -2355,60 +3542,121 @@ function createTracer() {
       }
     }
   }
-  function validateIntersections(g) {
-    const bad=new Set(),uncertain=new Set(),hash=new Map(),cell=12;
-    const capacity=g.chains.reduce((n,c)=>n+Math.max(0,c.flat.length-1),0);
-    // Dense inputs can validate over 500,000 chords on each retry.
-    // Keep indices and bounds in compact buffers; endpoint objects already
-    // belong to each chain. One stamp per chord suppresses duplicate queries.
-    const chainIds=new Uint32Array(capacity),pointIndices=new Uint32Array(capacity),seen=new Uint32Array(capacity);
-    const minXs=new Float64Array(capacity),minYs=new Float64Array(capacity),maxXs=new Float64Array(capacity),maxYs=new Float64Array(capacity);
-    const curved=g.chains.map(c=>c.segments.some(s=>s.type!=='L'));let checkedSegments=0;
-    const mark=(a,b)=>{bad.add(a);if(b!==undefined)bad.add(b);};
-    const outside=p=>p.x< -1e-7||p.y< -1e-7||p.x>g.w+1e-7||p.y>g.h+1e-7;
-    for(const c of g.chains){
-      const p=c.flat,isCurved=curved[c.id];
-      for(let i=1;i<p.length;i++){
-        const a=p[i-1],b=p[i];if(dist2(a,b)<1e-18)continue;
-        if(outside(a)||outside(b))mark(c.id);
-        const id=checkedSegments++,minX=Math.min(a.x,b.x),maxX=Math.max(a.x,b.x),minY=Math.min(a.y,b.y),maxY=Math.max(a.y,b.y);
-        chainIds[id]=c.id;pointIndices[id]=i;minXs[id]=minX;maxXs[id]=maxX;minYs[id]=minY;maxYs[id]=maxY;
-        const xmin=Math.floor((Math.min(a.x,b.x)-.026)/cell),xmax=Math.floor((Math.max(a.x,b.x)+.026)/cell),ymin=Math.floor((Math.min(a.y,b.y)-.026)/cell),ymax=Math.floor((Math.max(a.y,b.y)+.026)/cell);
-        for(let y=ymin;y<=ymax;y++)for(let x=xmin;x<=xmax;x++){
-          const key=x+','+y,bin=hash.get(key)||[];
-          for(const j of bin)if(seen[j]!==id+1){
-            seen[j]=id+1;const other=g.chains[chainIds[j]],otherCurved=curved[other.id];
-            // The hash cell is deliberately coarse. Reject pairs whose bounds
-            // are farther apart than the complete curve-flattening margin
-            // before doing endpoint, intersection, and distance calculations.
-            const margin=(isCurved?c.flatTolerance:0)+(otherCurved?other.flatTolerance:0)+.0001;
-            if(maxX+margin<minXs[j]||maxXs[j]+margin<minX||maxY+margin<minYs[j]||maxYs[j]+margin<minY)continue;
-            const previous=pointIndices[j],ta=other.flat[previous-1],tb=other.flat[previous];
-            const adjacent=c.id===other.id&&(Math.abs(i-previous)===1||(c.closed&&((i===1&&previous===p.length-1)||(previous===1&&i===p.length-1))));
-            let allowed=adjacent;
-            if(c.id!==other.id&&(c.a===other.a||c.a===other.b||c.b===other.a||c.b===other.b)){
-              for(const [u,pu] of [[c.a,p[0]],[c.b,p[p.length-1]]])for(const [v,pv] of [[other.a,other.flat[0]],[other.b,other.flat[other.flat.length-1]]])
-                if(u===v&&same(pu,pv)&&(same(a,pu)||same(b,pu))&&(same(ta,pv)||same(tb,pv)))allowed=true;
-            }
-            if(segmentConflict(a,b,ta,tb,allowed))mark(c.id,other.id);
-            // A close pair of chords may be ambiguous at the current precision.
-            // Keep the margin tied to each curve's actual flattening bound.
-            else if(!allowed&&(isCurved||otherCurved)&&Math.min(segmentDistance(a,ta,tb),segmentDistance(b,ta,tb),segmentDistance(ta,a,b),segmentDistance(tb,a,b))<(isCurved?c.flatTolerance:0)+(otherCurved?other.flatTolerance:0)+.0001) {
-              mark(c.id,other.id);
-              uncertain.add(c.id);
-              uncertain.add(other.id);
-            }
-          }
-          if(!hash.has(key))hash.set(key,bin);bin.push(id);
+  function intersectionPair(c,i,isCurved,other,j,otherCurved) {
+    // Keep the full graph's chain/chord ordering even when an incremental
+    // query starts from the earlier chain. This also preserves numeric ties.
+    if(c.id<other.id||(c.id===other.id&&i<j))return intersectionPair(other,j,otherCurved,c,i,isCurved);
+    const p=c.flat,a=p[i-1],b=p[i],ta=other.flat[j-1],tb=other.flat[j];
+    const adjacent=c.id===other.id&&(Math.abs(i-j)===1||(c.closed&&((i===1&&j===p.length-1)||(j===1&&i===p.length-1))));
+    let allowed=adjacent;
+    if(c.id!==other.id&&(c.a===other.a||c.a===other.b||c.b===other.a||c.b===other.b)) {
+      for(const [u,pu] of [[c.a,p[0]],[c.b,p[p.length-1]]])for(const [v,pv] of [[other.a,other.flat[0]],[other.b,other.flat[other.flat.length-1]]])
+        if(u===v&&same(pu,pv)&&(same(a,pu)||same(b,pu))&&(same(ta,pv)||same(tb,pv)))allowed=true;
+    }
+    if(segmentConflict(a,b,ta,tb,allowed))return 1;
+    if(!allowed&&(isCurved||otherCurved)&&Math.min(segmentDistance(a,ta,tb),segmentDistance(b,ta,tb),segmentDistance(ta,a,b),segmentDistance(tb,a,b))<
+      (isCurved?c.flatTolerance:0)+(otherCurved?other.flatTolerance:0)+.0001)return 2;
+    return 0;
+  }
+  function createIntersectionIndex(initialCapacity=0) {
+    // Versioned records let accepted chains change without rebuilding the
+    // unchanged graph. Stale records are ignored and compacted when they
+    // outnumber active records; this affects storage, never validation gates.
+    const cell=12;
+    let hash=new Map(),chains=[],curved=[],versions=[],counts=[],capacity=Math.max(8,initialCapacity),used=0,active=0,stamp=0;
+    let chainIds=new Uint32Array(capacity),pointIndices=new Uint32Array(capacity),generations=new Uint32Array(capacity),seen=new Uint32Array(capacity);
+    let minXs=new Float64Array(capacity),minYs=new Float64Array(capacity),maxXs=new Float64Array(capacity),maxYs=new Float64Array(capacity);
+    const grow=()=>{
+      capacity*=2;
+      const copy=(old,Type)=>{const next=new Type(capacity);next.set(old);return next;};
+      chainIds=copy(chainIds,Uint32Array);pointIndices=copy(pointIndices,Uint32Array);generations=copy(generations,Uint32Array);seen=copy(seen,Uint32Array);
+      minXs=copy(minXs,Float64Array);minYs=copy(minYs,Float64Array);maxXs=copy(maxXs,Float64Array);maxYs=copy(maxYs,Float64Array);
+    };
+    function addChord(c,i) {
+      const a=c.flat[i-1],b=c.flat[i];if(dist2(a,b)<1e-18)return;
+      if(used===capacity)grow();
+      const id=used++,minX=Math.min(a.x,b.x),maxX=Math.max(a.x,b.x),minY=Math.min(a.y,b.y),maxY=Math.max(a.y,b.y);
+      chainIds[id]=c.id;pointIndices[id]=i;generations[id]=versions[c.id]||0;
+      minXs[id]=minX;maxXs[id]=maxX;minYs[id]=minY;maxYs[id]=maxY;
+      counts[c.id]++;active++;
+      for(let y=Math.floor((minY-.026)/cell);y<=Math.floor((maxY+.026)/cell);y++)for(let x=Math.floor((minX-.026)/cell);x<=Math.floor((maxX+.026)/cell);x++) {
+        const key=x+','+y;let bin=hash.get(key);if(!bin){bin=[];hash.set(key,bin);}bin.push(id);
+      }
+    }
+    function beginChain(c) {
+      chains[c.id]=c;curved[c.id]=c.segments.some(s=>s.type!=='L');counts[c.id]=0;
+      if(versions[c.id]===undefined)versions[c.id]=0;
+    }
+    function addChain(c) {beginChain(c);for(let i=1;i<c.flat.length;i++)addChord(c,i);}
+    function query(c,i,isCurved,excluded,visit) {
+      const a=c.flat[i-1],b=c.flat[i],minX=Math.min(a.x,b.x),maxX=Math.max(a.x,b.x),minY=Math.min(a.y,b.y),maxY=Math.max(a.y,b.y);
+      if(++stamp===4294967296){seen.fill(0);stamp=1;}
+      for(let y=Math.floor((minY-.026)/cell);y<=Math.floor((maxY+.026)/cell);y++)for(let x=Math.floor((minX-.026)/cell);x<=Math.floor((maxX+.026)/cell);x++) {
+        const bin=hash.get(x+','+y);if(!bin)continue;
+        for(const record of bin)if(seen[record]!==stamp) {
+          seen[record]=stamp;
+          const id=chainIds[record];if(generations[record]!==versions[id]||excluded?.has(id))continue;
+          const other=chains[id],otherCurved=curved[id],margin=(isCurved?c.flatTolerance:0)+(otherCurved?other.flatTolerance:0)+.0001;
+          if(maxX+margin<minXs[record]||maxXs[record]+margin<minX||maxY+margin<minYs[record]||maxYs[record]+margin<minY)continue;
+          visit(other,pointIndices[record],otherCurved);
         }
       }
     }
-    return {bad,uncertain,checkedSegments};
+    function replace(c) {
+      active-=counts[c.id]||0;
+      versions[c.id]=(versions[c.id]||0)+1;
+      addChain(c);
+    }
+    function compact() {
+      if(used-active<=active)return;
+      const retained=chains.filter(Boolean);
+      hash=new Map();chains=[];curved=[];versions=[];counts=[];used=0;active=0;stamp=0;seen.fill(0);
+      for(const c of retained)addChain(c);
+    }
+    return {beginChain,addChord,addChain,query,replace,compact,count:id=>counts[id]||0,get checkedSegments(){return active;}};
   }
-  function validate(g,faces,exact=false,allowRefinement=true) {
+  function checkIntersectionChains(g,chains,index,excluded=null) {
+    const bad=new Set(),uncertain=new Set();
+    const capacity=chains.reduce((n,c)=>n+Math.max(0,c.flat.length-1),0),local=createIntersectionIndex(capacity);
+    const outside=p=>p.x< -1e-7||p.y< -1e-7||p.x>g.w+1e-7||p.y>g.h+1e-7;
+    for(const c of chains) {
+      const p=c.flat,isCurved=c.segments.some(s=>s.type!=='L');local.beginChain(c);
+      for(let i=1;i<p.length;i++) {
+        const a=p[i-1],b=p[i];if(dist2(a,b)<1e-18)continue;
+        if(outside(a)||outside(b))bad.add(c.id);
+        const visit=(other,j,otherCurved)=>{
+          const conflict=intersectionPair(c,i,isCurved,other,j,otherCurved);
+          if(conflict){bad.add(c.id);bad.add(other.id);if(conflict===2){uncertain.add(c.id);uncertain.add(other.id);}}
+        };
+        if(index)index.query(c,i,isCurved,excluded,visit);
+        local.query(c,i,isCurved,null,visit);local.addChord(c,i);
+      }
+    }
+    return {bad,uncertain,checkedSegments:local.checkedSegments};
+  }
+  function validateIntersections(g) {
+    return checkIntersectionChains(g,g.chains,null);
+  }
+  function createIntersectionValidator(g) {
+    // Unchanged pairs already passed the accepted graph's validation. Recheck
+    // every pair touching a replacement, including replacement-to-replacement
+    // pairs, with exactly the same predicates and spatial margins.
+    const capacity=g.chains.reduce((n,c)=>n+Math.max(0,c.flat.length-1),0),index=createIntersectionIndex(capacity);
+    for(const c of g.chains)index.addChain(c);
+    return {
+      validate(replacements) {
+        const chains=[...replacements.values()].sort((a,b)=>a.id-b.id),excluded=new Set(replacements.keys());
+        const result=checkIntersectionChains(g,chains,index,excluded);
+        result.checkedSegments+=index.checkedSegments-chains.reduce((n,c)=>n+index.count(c.id),0);
+        return result;
+      },
+      commit(replacements) {for(const c of replacements.values())index.replace(c);index.compact();},
+    };
+  }
+  function validate(g,faces,exact=false,allowRefinement=true,context=null) {
     // Let each intersection pass release its spatial index before refinement
     // or ownership checks allocate their own working data.
-    let {bad,uncertain,checkedSegments}=validateIntersections(g);
+    let {bad,uncertain,checkedSegments}=context?.intersections||validateIntersections(g);
     const mark=(a,b)=>{bad.add(a);if(b!==undefined)bad.add(b);};
     // Resolve chord uncertainty locally before changing otherwise valid curves.
     // Any ambiguity remaining after this one refinement still requires repair.
@@ -2433,6 +3681,10 @@ function createTracer() {
     for(const entries of incident.values())if(entries.length>=3){
       const a=entries.slice().sort((u,v)=>u.original-v.original).map(e=>e.token),b=entries.slice().sort((u,v)=>u.angle-v.angle).map(e=>e.token),off=b.indexOf(a[0]);
       if(a.some((id,i)=>id!==b[(off+i)%b.length]))entries.forEach(e=>mark(e.id));
+    }
+    if(context?.ownership&&!allowRefinement) {
+      for(const id of context.ownership.bad)bad.add(id);
+      return {ok:bad.size===0,bad,checkedSegments};
     }
     const models=faces.map(f=>{
       const rings=g.loops[f.id].map(r=>ringPoints(r,g.chains,'flat'));
@@ -2621,13 +3873,23 @@ function createTracer() {
     }
     progress('Building one shared boundary network');
     const g=graphOf(ids,w,h,faces);g.noise=opts.noise;g.preserveDetails=!!opts.preserveDetails;g.smoothJunctions=!!opts.smoothJunctions;
-    sampleBoundaries(g,rgb,faces,palette,alpha,mixtures);witnesses(ids,w,h,faces,opts.preserveDetails,rgb,palette,opts.noise,g);
+    sampleBoundaries(g,rgb,faces,palette,alpha,mixtures,data,ids);witnesses(ids,w,h,faces,opts.preserveDetails,rgb,palette,opts.noise,g);
     const warnings=[],tolerance=opts.tolerance;
     progress('Fitting primitives and tangent-continuous curves');
     const guideCount=fitGraph(g,faces,tolerance);
     progress('Checking crossings, junctions, holes, and region ownership');
-    const {validation,repairPasses,repairedChains,globalExactFallback}=repairGraph(g,faces,tolerance,progress);
+    const repair=repairGraph(g,faces,tolerance,progress);
+    const {repairPasses,repairedChains,globalExactFallback}=repair;
+    let validation=repair.validation;
     if(!validation.ok)throw Error('Internal topology validation failed; no potentially overlapping SVG was exported.');
+    let sharedStraightFits=0,sharedSmoothFits=0;
+    if(g.preserveDetails&&g.smoothJunctions) {
+      progress('Refining shared junctions against original source samples');
+      sharedStraightFits=fitSharedStraightJunctions(g,faces,tolerance);
+      sharedSmoothFits=fitSharedSmoothJunctions(g,faces,tolerance);
+      if(sharedStraightFits||sharedSmoothFits)validation=validate(g,faces,false,false);
+      if(!validation.ok)throw Error('Internal topology validation failed; no potentially overlapping SVG was exported.');
+    }
     const fallbackChains=g.chains.filter(c=>c.exact).length;
     const minimumTolerance=g.chains.reduce((m,c)=>Math.min(m,c.fitTolerance),tolerance);
     if(globalExactFallback)warnings.push('Used exact pixel geometry for the whole network after local repairs were exhausted.');
@@ -2638,7 +3900,7 @@ function createTracer() {
     if(opts.removeBackground)warnings.push(background<0?'Transparency dominates the border; no opaque background paint was removed.':'Removed only border-connected regions of the most frequent border color; enclosed regions of that color remain.');
     const result=exportSVG(g,faces,palette,opts);
     const stats={version:4,width:w,height:h,colors:palette.length,palette:palette.map(p=>p.hex),regions:faces.length,visibleRegions:faces.filter(f=>f.color>=0&&!f.omit).length,
-      recoveredPaints,autoMergedFragments:autoRecovery.fragments,autoMergedPixels:autoRecovery.pixels,threePaintPixels:retainedThreePaintPixels,weakPaintPixels,alphaBoundarySamples:g.alphaSamples||0,primitiveGuides:g.primitiveGuides,junctionJoins:g.junctionJoins,
+      recoveredPaints,autoMergedFragments:autoRecovery.fragments,autoMergedPixels:autoRecovery.pixels,threePaintPixels:retainedThreePaintPixels,weakPaintPixels,alphaBoundarySamples:g.alphaSamples||0,primitiveGuides:g.primitiveGuides,junctionJoins:g.junctionJoins,sharedStraightFits,sharedSmoothFits,
       featureProbes:faces.reduce((n,f)=>n+(f.probes?.length||0),0),detailLimitedChains:g.chains.filter(c=>c.detailTolerance<tolerance).length,
       sampleFallbackChains:g.chains.filter(c=>c.sampleFallback).length,
       sharedChains:g.chains.length,rawEdges:g.edgeCount,segments:g.chains.reduce((s,c)=>s+c.segments.length,0),removedPixels,relabeledPixels,uncertainPixels,guideCount,tolerance,

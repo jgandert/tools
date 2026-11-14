@@ -5,6 +5,7 @@ import { createSpiralDiagnostics } from "./spiral-diagnostics.js";
 import { createDarkBoundaryDiagnostics } from "./dark-boundary-diagnostics.js";
 import { createValidationDiagnostics, instrumentValidationCore } from "./validation-diagnostics.js";
 import { compareCampaignResults } from "./validation-summary.js";
+import { thinRectangle } from "./thin-shade-controls.js";
 
 const intersections = createSpiralDiagnostics();
 const dark = createDarkBoundaryDiagnostics(intersections);
@@ -86,6 +87,26 @@ test("study instrumentation preserves actual pixels, paths, stats and fallback d
     }
 });
 
+test("study instrumentation preserves the verified three-paint coverage path", () => {
+    const core = readFileSync(new URL("../tracer.js", import.meta.url), "utf8");
+    const baseline = new Function(`${core}\nreturn createTracer();`)();
+    const diagnostic = new Function(`${instrumentValidationCore(core)}\nreturn createTracer();`)();
+    const { input } = thinRectangle({
+        paints: [[241, 236, 216], [39, 119, 71], [78, 148, 84]],
+        rotation: .61,
+        shadeWidth: 1.5,
+    });
+    const options = { colors: 3, noise: 10, debug: true };
+    const before = baseline.trace(input, options);
+    const after = diagnostic.trace(input, options);
+    expect(after.svg).toBe(before.svg);
+    expect(after.debug).toEqual(before.debug);
+    const withoutTime = ({ ms, ...stats }) => stats;
+    expect(withoutTime(after.stats)).toEqual(withoutTime(before.stats));
+    expect(globalThis.validationStages.nearestLabels).toHaveLength(input.width * input.height);
+    expect(globalThis.validationStages.correctedLabels).toHaveLength(input.width * input.height);
+});
+
 test("round3 explicit40 native midpoint survives its operational global reassignment", () => {
     const intended = ["#f5eedf", "#625033", "#bd984e", "#c49f55", "#3c786f", "#8f7441", "#927c69"];
     const palette = ["#f5eedf", "#625033", "#bd984e", "#3c786f", "#8f7541", "#b5924c", "#79623a"];
@@ -141,4 +162,75 @@ test("paired campaign verification ignores timing and optional artifacts but cat
     expect(compareCampaignResults(baseline, diagnostic)).toEqual({ compared: 1, changed: [] });
     diagnostic.results[0].palette = ["#654321"];
     expect(compareCampaignResults(baseline, diagnostic).changed).toEqual(["shape/20/auto"]);
+});
+
+test("intersection diagnostics classify failures and retain replacement chain state", () => {
+    const core = readFileSync(new URL("../tracer.js", import.meta.url), "utf8");
+    const expose = source => new Function(`${source.replace("return {trace};",
+        "return {createIntersectionValidator};")}\nreturn createTracer();`)();
+    const baseline = expose(core), diagnostic = expose(instrumentValidationCore(core));
+    const normalize = result => ({ bad: [...result.bad].sort(), uncertain: [...result.uncertain].sort(),
+        checkedSegments: result.checkedSegments });
+    for (const reason of ["bounds", "intersection", "flattening uncertainty"]) {
+        const chain = (id, flat, curved = false) => ({
+            id, flat, raw: flat, segments: [{ type: curved ? "C" : "L" }], flatTolerance: .0125,
+            a: { id: id * 2, p: flat[0] }, b: { id: id * 2 + 1, p: flat.at(-1) },
+            retry: 0, fitTolerance: 1.25, exact: false,
+        });
+        const graph = { w: 12, h: 10, chains: [
+            chain(0, [{ x: 1, y: 2 }, { x: 10, y: 2 }], reason === "flattening uncertainty"),
+            chain(1, [{ x: 1, y: 6 }, { x: 10, y: 6 }]),
+        ] };
+        const flat = reason === "bounds" ? [{ x: -.1, y: 2 }, { x: 10, y: 2 }] :
+            reason === "intersection" ? [{ x: 5, y: 0 }, { x: 5, y: 8 }] :
+                [{ x: 1, y: 6.005 }, { x: 10, y: 6.005 }];
+        const trial = { ...graph.chains[0], flat, retry: 4, fitTolerance: .03125, exact: true };
+        const replacements = new Map([[0, trial]]), before = structuredClone(graph);
+        const expected = baseline.createIntersectionValidator(graph).validate(replacements);
+        globalThis.validationStages = { events: [] };
+        const actual = diagnostic.createIntersectionValidator(graph).validate(replacements);
+        expect(normalize(actual)).toEqual(normalize(expected));
+        expect(graph).toEqual(before);
+        const events = globalThis.validationStages.events.filter(event => event.reason === reason);
+        expect(events.length).toBeGreaterThan(0);
+        expect(events[0].chains).toEqual(reason === "bounds" ? [0] : [0, 1]);
+        expect(events[0].states.find(state => state.id === 0)).toEqual({
+            id: 0, retry: 4, tolerance: .03125, exact: true,
+        });
+        if (reason !== "bounds") expect(events[0].point).toEqual({
+            a: flat[0], b: flat[1], c: graph.chains[1].flat[0], d: graph.chains[1].flat[1],
+        });
+    }
+});
+
+test("cached ownership diagnostics retain area and witness attribution with trial state", () => {
+    const core = readFileSync(new URL("../tracer.js", import.meta.url), "utf8");
+    const expose = source => new Function(`${source.replace("return {trace};",
+        "return {createJointOwnershipValidator};")}\nreturn createTracer();`)();
+    const baseline = expose(core), diagnostic = expose(instrumentValidationCore(core));
+    for (const reason of ["face area", "witness swept band"]) {
+        const flat = [{ x: 2, y: 2 }, { x: 10, y: 2 }, { x: 10, y: 10 },
+            { x: 2, y: 10 }, { x: 2, y: 2 }];
+        const node = { id: 0, p: flat[0] }, chain = {
+            id: 0, a: node, b: node, right: 0, left: -1, flat, raw: flat, closed: true, freeLoop: true,
+            segments: flat.slice(1).map((b, i) => ({ type: "L", a: flat[i], b })),
+            retry: 0, fitTolerance: 1.25, exact: false,
+        };
+        const graph = { w: 32, h: 20, chains: [chain], loops: [[[0]]] };
+        const faces = [{ id: 0, color: 0, witness: { x: 5, y: 5 } }];
+        const replacement = { ...chain, retry: 3, fitTolerance: .0625,
+            flat: reason === "face area" ? flat.slice().reverse() : flat.map(p => ({ x: p.x + 12, y: p.y })) };
+        const replacements = new Map([[0, replacement]]), before = structuredClone(graph);
+        const expected = baseline.createJointOwnershipValidator(graph, faces).validate(replacements);
+        globalThis.validationStages = { events: [] };
+        const actual = diagnostic.createJointOwnershipValidator(graph, faces).validate(replacements);
+        expect({ ...actual, bad: [...actual.bad] }).toEqual({ ...expected, bad: [...expected.bad] });
+        expect(graph).toEqual(before);
+        const events = globalThis.validationStages.events.filter(event => event.reason === reason);
+        expect(events.length).toBeGreaterThan(0);
+        expect(events[0]).toEqual({
+            reason, point: faces[0].witness, chains: [0],
+            states: [{ id: 0, retry: 3, tolerance: .0625, exact: false }],
+        });
+    }
 });
