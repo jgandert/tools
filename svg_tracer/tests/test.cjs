@@ -181,7 +181,7 @@ assert.throws(() => tracer.trace({
     data: { length: 2001 * 2001 * 4 },
 }), /4 million pixels/);
 console.log(`\n${records.length} image cases and 5 invalid-input checks passed.`);
-fs.writeFileSync(path.join(__dirname, "test-results.json"), JSON.stringify({
+if (process.env.SVG_TRACER_REPORT) fs.writeFileSync(process.env.SVG_TRACER_REPORT, JSON.stringify({
     imageCases: records.length,
     invalidInputChecks: 5,
     records,

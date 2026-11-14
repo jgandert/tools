@@ -1,12 +1,8 @@
 /* Copyright 2026 Joschua Gandert - SPDX-License-Identifier: Apache-2.0 */
 /* global Buffer, process */
 import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
-import { createRequire } from "node:module";
+import { launchChromium } from "./helpers/browser.cjs";
 
-const playwrightPath = createRequire(import.meta.url).resolve("playwright", {
-    paths: [import.meta.dir, ...(process.env.NODE_PATH || "").split(":").filter(Boolean)],
-});
-const { chromium } = await import(playwrightPath);
 
 let browser;
 let context;
@@ -16,7 +12,7 @@ let externalRequests;
 const toolURL = new URL("../index.html", import.meta.url).href;
 
 beforeAll(async () => {
-    browser = await chromium.launch({ headless: true });
+    browser = await launchChromium();
 });
 
 beforeEach(async () => {

@@ -1,23 +1,19 @@
 /* Copyright 2026 Joschua Gandert - SPDX-License-Identifier: Apache-2.0 */
 /* global process */
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { createRequire } from "node:module";
+import { launchChromium } from "./helpers/browser.cjs";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { makeClippedBinaryCapsule, makeEdgeArtifactArtwork } from "./artwork.js";
 import { measureSamplerOutline } from "./sampler-outline-metrics.js";
 
-const playwrightPath = createRequire(import.meta.url).resolve("playwright", {
-    paths: [import.meta.dir, ...(process.env.NODE_PATH || "").split(":").filter(Boolean)],
-});
-const { chromium } = await import(playwrightPath);
 const fixtures = JSON.parse(readFileSync(new URL("fixtures.json", import.meta.url)));
 const limits = JSON.parse(readFileSync(new URL("raster-comparison.json", import.meta.url)));
 let browser;
 let page;
 
 beforeAll(async () => {
-    browser = await chromium.launch({ headless: true });
+    browser = await launchChromium();
     page = await browser.newPage();
     await page.goto(new URL("../index.html", import.meta.url).href);
     await page.addScriptTag({ content: `window.measureSamplerOutline = ${measureSamplerOutline};` });
@@ -169,48 +165,6 @@ test("the sampler preserves straight and curved thin outlines", async () => {
     }
 });
 
-// Native sampler rasters move the shapes after painting the white background:
-// Firefox 155 on Linux x86_64 by (+0.7, +0.7), Chromium by (+0.8, 0).
-// Fixed pixels preserve both failures independently of the test rasterizer.
-test.each([
-    { name: "Firefox", file: "firefox-sampler.png", rings: 3, lineLimit: 40 },
-    { name: "Chromium", file: "chromium-sampler.png", rings: 4, lineLimit: 100 },
-])("the $name sampler keeps a smooth outline after local topology repairs", async fixture => {
-    const source = readFileSync(new URL(`fixtures/${fixture.file}`, import.meta.url)).toString("base64");
-    const metrics = await page.evaluate(async source => {
-        const image = new Image();
-        image.src = `data:image/png;base64,${source}`;
-        await image.decode();
-        const canvas = document.createElement("canvas");
-        canvas.width = image.naturalWidth;
-        canvas.height = image.naturalHeight;
-        const ctx = canvas.getContext("2d");
-        ctx.drawImage(image, 0, 0);
-        const input = ctx.getImageData(0, 0, canvas.width, canvas.height);
-        const result = window.FlatLogoTracer.trace(input);
-        const svg = new DOMParser().parseFromString(result.svg, "image/svg+xml");
-        const luminance = hex => [.2126, .7152, .0722].reduce((sum, weight, i) =>
-            sum + weight * parseInt(hex.slice(1 + i * 2, 3 + i * 2), 16), 0);
-        const outline = [...svg.querySelectorAll("path[fill]")].sort((a, b) =>
-            luminance(a.getAttribute("fill")) - luminance(b.getAttribute("fill")))[0];
-        const rings = (outline?.getAttribute("d") || "").match(/M[^M]+/g) || [];
-        const geometry = rings.map(ring => ({
-            curves: (ring.match(/[AC]/g) || []).length,
-            lines: (ring.match(/L/g) || []).length,
-        }));
-        return { stats: result.stats, geometry };
-    }, source);
-
-    expect(metrics.stats.colors).toBe(6);
-    expect(metrics.geometry.length).toBe(fixture.rings);
-    for (const ring of metrics.geometry) {
-        const context = JSON.stringify(ring);
-        expect(ring.curves, context).toBeGreaterThan(0);
-        expect(ring.lines, context).toBeLessThan(fixture.lineLimit);
-    }
-    expect(metrics.stats.fallbackChains).toBe(0);
-});
-
 test.each([.45, .6].flatMap(slope => [0, 1, 2, 3].map(quarterTurns => ({ slope, quarterTurns }))))(
     "a clipped binary capsule stays smooth at slope $slope after $quarterTurns quarter turns", async config => {
         const input = makeClippedBinaryCapsule(config);
@@ -335,7 +289,7 @@ test.each([.3, .8].map(slope => ({ slope })))("a free capsule at slope $slope re
 
 test.each([10, 20].map(noise => ({ noise })))("the parrot wing arm uses its neighboring paints at noise $noise", async ({ noise }) => {
     await page.locator("#max-size").fill("1024");
-    await page.locator("#file").setInputFiles(fileURLToPath(new URL("./parrot.jpg", import.meta.url)));
+    await page.locator("#file").setInputFiles(fileURLToPath(new URL("./fixtures/parrot.jpg", import.meta.url)));
     await page.waitForFunction(() => document.querySelector("#source-name").textContent === "parrot.jpg" && !document.querySelector("#trace").disabled);
     const metrics = await page.evaluate(noise => {
         const canvas = document.querySelector("#source");

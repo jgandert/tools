@@ -1,21 +1,17 @@
 /* Copyright 2026 Joschua Gandert - SPDX-License-Identifier: Apache-2.0 */
 /* global process */
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { createRequire } from "node:module";
+import { launchChromium } from "./helpers/browser.cjs";
 import { makeOutlinedArtwork } from "./outlined-artwork.js";
 import { makeJunctionArtwork } from "./junction-artwork.js";
 import { measureOutlinedTrace } from "./outline-metrics.js";
 
-const playwrightPath = createRequire(import.meta.url).resolve("playwright", {
-    paths: [import.meta.dir, ...(process.env.NODE_PATH || "").split(":").filter(Boolean)],
-});
-const { chromium } = await import(playwrightPath);
 let browser;
 let page;
 const measurements = [];
 
 beforeAll(async () => {
-    browser = await chromium.launch({ headless: true });
+    browser = await launchChromium();
     page = await browser.newPage();
     await page.goto(new URL("../index.html", import.meta.url).href);
     await page.addScriptTag({ content: `window.makeOutlinedArtwork = ${makeOutlinedArtwork}; window.makeJunctionArtwork = ${makeJunctionArtwork}; window.measureOutlinedTrace = ${measureOutlinedTrace};` });
