@@ -6,6 +6,9 @@
 function createTracer() {
   'use strict';
   const TAU = 2 * Math.PI, EPS = 1e-8;
+  const typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
+  const typedArrayKind = Object.getOwnPropertyDescriptor(typedArrayPrototype, Symbol.toStringTag).get;
+  const typedArrayLength = Object.getOwnPropertyDescriptor(typedArrayPrototype, 'length').get;
   const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
   const sq = v => v * v;
   const dist2 = (a, b) => sq(a.x - b.x) + sq(a.y - b.y);
@@ -2297,9 +2300,20 @@ function createTracer() {
     return {smoothJoins,maxSmoothJoinAngleDegrees:maxSmoothJoinAngle};
   }
   function trace(image,options={},progress=()=>{}) {
-    const {width:w,height:h,data}=image;
-    if(!Number.isInteger(w)||!Number.isInteger(h)||w<1||h<1||!data||data.length!==w*h*4)throw Error('Expected RGBA data with valid width and height.');
+    if(!image||typeof image!=='object')throw Error('Expected RGBA data with valid width and height.');
+    const {width:w,height:h}=image;
+    if(!Number.isInteger(w)||!Number.isInteger(h)||w<1||h<1)throw Error('Expected RGBA data with valid width and height.');
     if(w*h>4_000_000)throw Error('The working raster is limited to 4 million pixels.');
+    const data=image.data;
+    const kind=ArrayBuffer.isView(data)?typedArrayKind.call(data):null,array=Array.isArray(data);
+    const length=kind?typedArrayLength.call(data):array?data.length:undefined;
+    if(length!==w*h*4)throw Error('Expected RGBA data with valid width and height.');
+    // Native unsigned byte views (including Buffer and other realms) already
+    // enforce this range. Intrinsic getters use the real view kind and length,
+    // ignoring shadowed public metadata. Check other numeric containers once.
+    if(kind!=='Uint8Array'&&kind!=='Uint8ClampedArray') {
+      for(let i=0;i<length;i++)if(!Number.isInteger(data[i])||data[i]<0||data[i]>255)throw Error('Expected RGBA data as an array of integer bytes.');
+    }
     const opts={colors:0,tolerance:1.25,noise:10,minArea:6,removeBackground:false,preserveDetails:true,smoothJunctions:true,...options};
     for(const key of ['colors','tolerance','noise','minArea'])if(!Number.isFinite(+opts[key]))throw Error(`Invalid ${key}.`);
     opts.colors=clamp(Math.round(opts.colors),0,64);opts.tolerance=clamp(+opts.tolerance,.15,6);opts.noise=clamp(+opts.noise,0,40);opts.minArea=clamp(Math.round(opts.minArea),0,10000);
