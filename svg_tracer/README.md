@@ -10,6 +10,34 @@ Start with the defaults. Keep **Protect thin outlines and small accents** enable
 
 The working dimension limits computation while preserving the original dimensions in the exported SVG. Downsampling can erase a narrow feature before tracing begins. Changing options clears stale results and requires another trace. Invalid or unreadable imports retain the previous source and result. GIF input traces a decoded frame rather than exporting animation.
 
+### Command line with Python and Podman
+
+Run `trace.py` with Python 3.10 or newer and working Podman on Linux. Bun and the Sharp image decoder run inside the container; they do not need to be installed on the host. The first invocation builds a dependency image and needs internet access to download Bun and packages. Later runs reuse it; changing the container recipe or dependency lockfile builds a new image automatically. Runtime tracing has networking disabled.
+
+The local source tree beside `trace.py` is mounted read-only on every invocation. The container loads the current `tracer.js` and its local JavaScript dependencies directly; no tracer source is baked into the image. Updating the local checkout takes effect on the next invocation, without rebuilding the dependency image. Keep `trace.py`, `tracer.js`, and `cli/` together. The script does not fetch upstream source updates.
+
+Trace one file, or every supported image directly inside a directory:
+
+```sh
+python3 trace.py artwork.png -o artwork.svg
+python3 trace.py ./images -o ./vectors
+python3 trace.py ./images -o ./vectors --recursive
+```
+
+Without `-o`, SVGs are saved beside their source images. A directory input takes an output directory; a file input takes an SVG filename. Recursive runs preserve subdirectories; directory scans skip symbolic links. Existing outputs require `--overwrite`; colliding source stems such as `logo.png` and `logo.jpg` are rejected before tracing. Each SVG is written only after that image traces successfully. A failed image leaves its previous SVG intact, other images continue, and the command exits with a nonzero status. Outputs are owned by the invoking user through Podman's `keep-id` user namespace. Bind mounts disable SELinux labeling for this container without relabeling the source directories.
+
+The `/source` and `/input` mounts are read-only; `/output` is writable. When outputs go beside inputs or inside the source tree, the output directory is also accessible through that writable mount. Choose a separate output directory to keep the entire code and input trees read-only.
+
+Unspecified tracing options use the current core's defaults. The maximum working dimension defaults to 1024 pixels. To reproduce the higher-detail, two-paint batch with dominant background removal:
+
+```sh
+python3 trace.py to/ --overwrite --colors 2 --remove-background --max-size 2000 --tolerance 0.5 --min-area 1 --noise 5
+```
+
+The paint count includes the background before removal; enclosed regions of that paint remain. `--help` lists all options, including `--no-preserve-details` and `--no-smooth-junctions`. Smaller tolerance and area thresholds preserve more detail but can retain raster noise and increase SVG size.
+
+The CLI accepts PNG, JPEG, WebP, GIF, TIFF, and AVIF, traces the first frame/page, applies EXIF orientation, and preserves the oriented original dimensions in the SVG. Sharp's decoding and resizing can differ from browser canvas, so results need not be byte-identical to the browser's. BMP is supported by the browser importer but not this CLI.
+
 ## Algorithm
 
 Palette discovery favors flat interior samples rather than edge shadows. A separate directional evidence pass finds coherent narrow paints and compact accents without promoting every compression fringe to a paint. Small paint cores take priority over longer coreless fringes; near-black and near-white candidates are normalized before checking whether the paint already exists. Coreless candidates need stronger evidence against existing paint mixtures as noise cleanup increases. Antialias decoding uses spatially supported paints and two- or three-paint mixtures. A gray pixel between black and white is not assigned a remote blue paint merely because blue is nearer in a perceptual color space.
@@ -99,6 +127,23 @@ Gradients, partial-opacity vector paints, font recovery, and subpixel details wi
 The tracer package scopes the classic `tracer.js` factory to CommonJS for Node's `.cjs` callers. The tests directory retains its own ESM scope for imported JavaScript helpers; `.cjs` entry points work in either scope. These package settings do not change classic-script browser or Blob Worker loading.
 
 `tracer.js` contains the self-contained `createTracer()` factory with no DOM dependency. The browser adapter in `index.html` runs the same core in a worker and exposes `window.FlatLogoTracer.trace(image, options, progress)` for synchronous integrations. Image input is `{width, height, data}` with RGBA bytes: unsigned byte views, Buffers, numeric arrays, and wider numeric typed arrays containing integers from 0 through 255 are accepted. Sparse arrays, strings, fractional channels, and nonfinite or out-of-range channels are rejected before processing. Unsigned byte views use a constant-time validation path, including views from another JavaScript realm. Typed-array kind and storage length are read through intrinsic accessors, so shadowed `length` or `Symbol.toStringTag` properties cannot bypass validation. Oversized image dimensions are rejected before inspecting pixel storage. Options and tolerances use working pixels. `outputWidth` and `outputHeight` set the exported dimensions. Invalid output dimensions are rejected before image processing; positive fractional dimensions, numeric strings, and nullish defaults retain their existing behavior.
+
+Run all maintained regressions from this directory with Node or Bun, plus Python 3.10 or newer, Bun's test runner, and Playwright with Chromium installed:
+
+```sh
+node tests/run.mjs
+node tests/run.mjs core
+node tests/run.mjs browser
+```
+
+The `core` group includes the dependency-free fixtures, every `.test.cjs` suite, nonbrowser Bun tests, and Python CLI planning checks. The `browser` group runs the browser Bun suites. The default runs both. Diagnostic studies and timing benchmarks are separate so they do not silently become test gates. `BUN_BINARY` and `PYTHON_BINARY` can select executables outside `PATH`; Playwright honors `PLAYWRIGHT_BROWSERS_PATH`; `CHROMIUM_EXECUTABLE_PATH` selects an installed browser consistently for every browser suite and the capture command. Running the script with Bun uses that same Bun executable for its child tests. A missing runtime or failed command makes the runner exit unsuccessfully.
+
+Run the CLI planning checks from this directory; enable the container checks to exercise real tracing, output protection, and live source updates through Podman:
+
+```sh
+python3 -m unittest discover -s tests -p 'trace_cli_test.py'
+SVG_TRACER_PODMAN_TESTS=1 python3 -m unittest discover -s tests -p 'trace_cli_test.py'
+```
 
 Run the bundled image and invalid-input regression checks from this directory:
 
