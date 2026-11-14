@@ -173,6 +173,18 @@ function createTracer() {
     // global color-count penalty and promoting every JPEG fringe to a paint.
     const sourceAliases=[];
     let recoveredPaints=preserveDetails?recoverDetailPaints(rgb,opaque,w,h,palette,noise,!kWanted,alpha,sourceData,sourceAliases):0;
+    // A clean opaque three-paint raster has a stronger invariant than local
+    // plateaus: all of its RGB samples lie in one coverage triangle, within
+    // byte-rounding error. Use that evidence only when the complete source
+    // verifies it; noisy, translucent, collinear, and larger palettes retain
+    // the ordinary spatial decoder. An explicit two-paint request stays capped.
+    const coverageModel=preserveDetails&&(!kWanted||kWanted===3)&&palette.length<=3?
+      sourceCoverageModel(rgb,alpha,sourceData,w,h,palette):null;
+    if(coverageModel) {
+      recoveredPaints+=Math.max(0,coverageModel.palette.length-palette.length);
+      palette.splice(0,palette.length,...coverageModel.palette);
+      sourceAliases.length=0;
+    }
     const labels=new Int16Array(n).fill(-1);
     for(let p=0;p<n;p++)if(opaque[p]) {
       const v=lab(rgb[3*p],rgb[3*p+1],rgb[3*p+2]);
@@ -182,10 +194,115 @@ function createTracer() {
     // Perceptual nearest paint is NOT a valid antialias decoder. A black/white
     // mixture can be closer to blue in Oklab than to either endpoint. Resolve
     // uncertain pixels using only paints supported by nearby confident pixels.
-    const correction=resolveMixtures(rgb,opaque,labels,palette,w,h,noise);
+    const correction=resolveMixtures(rgb,opaque,labels,palette,w,h,noise,coverageModel);
     const folded=foldSourceAliases(rgb,labels,palette,correction,sourceAliases,w);
     recoveredPaints-=folded.removed;
     return {palette:folded.palette,labels,recoveredPaints,...correction};
+  }
+  function sourceCoverageModel(rgb,alpha,sourceData,w,h,palette) {
+    const data=sourceData||rgb,stride=sourceData?4:3,n=w*h,observations=new Map();
+    const keyAt=p=>data[p*stride]*65536+data[p*stride+1]*256+data[p*stride+2];
+    for(let p=0;p<n;p++) {
+      if((sourceData?data[p*4+3]:alpha?.[p])!==255)return null;
+      const key=keyAt(p);
+      let sample=observations.get(key);
+      if(sample)sample.count++;
+      else {
+        // Bound discovery work independently of the working image size. A
+        // photograph with many source colors is not an exact coverage model.
+        if(observations.size===4096)return null;
+        observations.set(key,{key,count:1,rgb:[key>>16,(key>>8)&255,key&255]});
+      }
+    }
+    const candidates=[...observations.values()].filter(sample=>sample.count>=16).sort((a,b)=>b.count-a.count).slice(0,12);
+    if(candidates.length<3)return null;
+    // Flat 2x2 source patches are paint evidence, even when their colors lie
+    // inside another paint triangle. Never reinterpret a fourth accent as AA.
+    const paintEvidence=new Set();
+    for(let y=0;y<h-1;y++)for(let x=0;x<w-1;x++) {
+      const p=y*w+x,key=keyAt(p);
+      if(keyAt(p+1)===key&&keyAt(p+w)===key&&keyAt(p+w+1)===key)paintEvidence.add(key);
+      if(paintEvidence.size>3)return null;
+    }
+    // A one-pixel mark has no square core. Three repeated source pixels with
+    // the same paint on both parallel flanks still identify an isolated mark;
+    // an ordinary antialiased boundary has different paints on its two sides.
+    const directions=[[1,0],[0,1],[1,1],[1,-1]];
+    for(let y=1;y<h-1;y++)for(let x=1;x<w-1;x++) {
+      const p=y*w+x,key=keyAt(p);
+      if(paintEvidence.has(key)||observations.get(key).count<3)continue;
+      for(const [dx,dy] of directions) {
+        const reach=Math.abs(dx)+Math.abs(dy);
+        if(x<reach||y<reach||x+reach>=w||y+reach>=h)continue;
+        const along=dy*w+dx,across=dx*w-dy;
+        if(keyAt(p-along)!==key||keyAt(p+along)!==key)continue;
+        const flank=keyAt(p+across);
+        if(flank===key)continue;
+        let isolated=true;
+        for(let offset=-1;offset<=1;offset++) {
+          if(keyAt(p+offset*along-across)!==flank||keyAt(p+offset*along+across)!==flank){isolated=false;break;}
+        }
+        if(!isolated)continue;
+        paintEvidence.add(key);
+        if(paintEvidence.size>3)return null;
+        break;
+      }
+    }
+    // Squared RGB error from rounding three independent channels is at most
+    // 3 * (1/2)^2. This is a source-format bound, not a noise tolerance.
+    const roundingError=.750001;
+    for(let i=0;i<candidates.length;i++)for(let j=i+1;j<candidates.length;j++)for(let k=j+1;k<candidates.length;k++) {
+      const paints=[candidates[i],candidates[j],candidates[k]];
+      if([...paintEvidence].some(key=>!paints.some(paint=>paint.key===key)))continue;
+      const [A,B,C]=paints.map(paint=>paint.rgb),u=B.map((v,c)=>v-A[c]),v=C.map((value,c)=>value-A[c]);
+      const dot=(a,b)=>a.reduce((sum,value,c)=>sum+value*b[c],0);
+      const uu=dot(u,u),vv=dot(v,v),uv=dot(u,v),det=uu*vv-uv*uv;
+      const longest=Math.max(uu,vv,B.reduce((sum,value,c)=>sum+sq(value-C[c]),0));
+      // The shortest altitude bounds how much channel rounding can perturb
+      // coverage. Nearly collinear paints cannot determine three weights.
+      if(det<longest*16)continue;
+      const pairs=[[0,1],[0,2],[1,2]].map(([a,b])=>{
+        const start=paints[a].rgb,direction=paints[b].rgb.map((value,c)=>value-start[c]);
+        return {a,b,start,direction,den:dot(direction,direction)};
+      });
+      const coverages=new Map();let valid=true;
+      for(const sample of observations.values()) {
+        let best=null;
+        for(const pair of pairs) {
+          const {a,b,start,direction,den}=pair;
+          const t=clamp(sample.rgb.reduce((sum,value,c)=>sum+(value-start[c])*direction[c],0)/den,0,1);
+          const residual=sample.rgb.reduce((sum,value,c)=>sum+sq(value-start[c]-t*direction[c]),0);
+          if(!best||residual<best.residual) {
+            const weights=[0,0,0];weights[a]=1-t;weights[b]=t;best={weights,residual};
+          }
+        }
+        // Prefer a source-consistent pair. Otherwise rounding along a genuine
+        // two-paint edge can manufacture a tiny third-paint weight.
+        if(best.residual>roundingError) {
+          const q=sample.rgb.map((value,c)=>value-A[c]),qu=dot(q,u),qv=dot(q,v);
+          const b=(qu*vv-qv*uv)/det,c=(qv*uu-qu*uv)/det,a=1-b-c;
+          if(a>=0&&b>=0&&c>=0) {
+            const residual=q.reduce((sum,value,j)=>sum+sq(value-b*u[j]-c*v[j]),0);
+            if(residual<best.residual)best={weights:[a,b,c],residual};
+          }
+        }
+        if(best.residual>roundingError){valid=false;break;}
+        coverages.set(sample.key,best);
+      }
+      if(!valid)continue;
+      // Retain existing palette order where possible; replacing an unsupported
+      // antialias center must not needlessly reorder already recovered paints.
+      const order=[...new Set(palette.map(paint=>paints.findIndex(candidate=>candidate.rgb.every((value,c)=>value===paint.rgb[c]))).filter(index=>index>=0))];
+      for(let color=0;color<3;color++)if(!order.includes(color))order.push(color);
+      const ordered=order.map(index=>{const rgb=paints[index].rgb;return {rgb,lab:lab(...rgb),hex:hex(rgb)};});
+      for(const fit of coverages.values()) {
+        fit.weights=order.map(index=>fit.weights[index]);
+        fit.winner=fit.weights.indexOf(Math.max(...fit.weights));
+        fit.paints=fit.weights.map((weight,color)=>({color,weight})).filter(paint=>paint.weight>1e-6);
+      }
+      return {palette:ordered,coverages,keyAt};
+    }
+    return null;
   }
   function recoverDetailPaints(rgb,opaque,w,h,palette,noise,allowNew=true,alpha=null,sourceData=null,sourceAliases=[]) {
     const startingPaints=palette.length,sourceEstimates=[];
@@ -304,6 +421,11 @@ function createTracer() {
     // Verify filtered support against the original pixels, but keep each new
     // shade through mixture resolution so removing it cannot move other labels.
     // Fold qualifying shades into their source-supported base paint afterward.
+    // Match the range scale used by prepare(), with a cap to keep distinct
+    // accents recoverable even at the highest cleanup settings. Both channel
+    // range and perceptual proximity must agree before widening the match.
+    const sourceTolerance=Math.max(nearPaint,Math.min(32,noise*Math.sqrt(6)));
+    const sourceDistanceLimit=.0015;
     const basePaints=palette.slice(0,startingPaints);
     for(let i=palette.length-1;i>=startingPaints;i--) {
       const source=sourceEstimates[i];
@@ -313,7 +435,8 @@ function createTracer() {
       const sourceLab=lab(...source),qualified=[];
       for(let j=0;j<startingPaints;j++) {
         const distance=cd(basePaints[j].lab,sourceLab);
-        if(distance<minSeparation||source.every((value,channel)=>Math.abs(value-basePaints[j].rgb[channel])<=nearPaint)) qualified.push({j,distance});
+        const channelDistance=Math.max(...source.map((value,channel)=>Math.abs(value-basePaints[j].rgb[channel])));
+        if(distance<minSeparation||channelDistance<=nearPaint||distance<sourceDistanceLimit&&channelDistance<=sourceTolerance) qualified.push({j,distance});
       }
       qualified.sort((a,b)=>a.distance-b.distance||a.j-b.j);
       if(qualified.length)sourceAliases.push({index:i,target:qualified[0].j});
@@ -321,13 +444,15 @@ function createTracer() {
     return recovered;
   }
 
-  function resolveMixtures(rgb,opaque,labels,palette,w,h,noise) {
-    const n=w*h,k=palette.length,seed=new Int16Array(n).fill(-1),direct=new Int16Array(n).fill(-1),directError=new Float32Array(n);
+  function resolveMixtures(rgb,opaque,labels,palette,w,h,noise,coverageModel=null) {
+    if(coverageModel)return resolveSourceCoverage(labels,w,h,coverageModel);
+    const n=w*h,k=palette.length,seed=new Int16Array(n).fill(-1),direct=new Int16Array(n).fill(-1),directError=new Float32Array(n),interiorSeed=new Uint8Array(n),interiorCore=new Uint8Array(n);
     const separation=palette.map((a,i)=>{
       let d=Infinity;for(let j=0;j<k;j++)if(j!==i)d=Math.min(d,a.rgb.reduce((s,v,c)=>s+sq(v-palette[j].rgb[c]),0));
       return d;
     });
     const radius2=3*sq(Math.max(10,noise*1.6)),uncertain=[],mixtures=new Map();
+    const interiorRange=Math.max(8,Math.min(16,noise*1.2));
     let relabeledPixels=0;
     for(let p=0;p<n;p++)if(opaque[p]) {
       let best=Infinity,win=0;
@@ -336,9 +461,76 @@ function createTracer() {
         if(d<best){best=d;win=j;}
       }
       direct[p]=win;directError[p]=best;
-      if(best<=Math.min(radius2,separation[win]*.04)) {
+      const pure=best<=Math.min(radius2,separation[win]*.04);
+      let interior=true;
+
+      // Gradients can have no palette-pure seed near an edge. Require a full
+      // opaque five-pixel stencil, matching discovery's two-pixel reach, so a
+      // narrow antialias or sharpening fringe cannot supply interior evidence.
+
+      {
+        const x=p%w,y=Math.floor(p/w);
+        for(let dy=-2;dy<=2&&interior;dy++)for(let dx=-2;dx<=2;dx++) {
+          if(x+dx<0||y+dy<0||x+dx>=w||y+dy>=h) {
+            interior=false;
+            break;
+          }
+          const q=p+dy*w+dx;
+          if(!opaque[q]||Math.abs(rgb[3*q]-rgb[3*p])>interiorRange||
+            Math.abs(rgb[3*q+1]-rgb[3*p+1])>interiorRange||Math.abs(rgb[3*q+2]-rgb[3*p+2])>interiorRange) {
+            interior=false;
+            break;
+          }
+        }
+      }
+      if(interior||pure) {
+        interiorCore[p]=interior?1:0;
+        interiorSeed[p]=pure?0:1;
         seed[p]=win;if(labels[p]!==win)relabeledPixels++;labels[p]=win;
       } else uncertain.push(p);
+    }
+    // A palette match alone can be an AA mixture of two other local paints.
+    // Keep compact cores and exact RGB matches: a local mixture cannot disprove
+    // a real collinear thin paint. Send other unsupported intermediate colors
+    // back through unmixing when opposing interior samples explain them. With cleanup off,
+    // accept only the three-channel byte-rounding residual.
+
+    const aliasResidualLimit=noise>0?radius2:.750001;
+    if(k>2)for(let p=0;p<n;p++)if(seed[p]>=0&&!interiorCore[p]&&directError[p]>0) {
+      const color=seed[p],x=p%w,y=Math.floor(p/w);
+      let core=x>0&&y>0&&x<w-1&&y<h-1;
+      for(let dy=-1;dy<=1&&core;dy++)for(let dx=-1;dx<=1;dx++)if(direct[p+dy*w+dx]!==color) {
+        core=false;
+        break;
+      }
+      if(core)continue;
+      const local=new Map();
+      for(let dy=-6;dy<=6;dy++)for(let dx=-6;dx<=6;dx++) {
+        if(x+dx<0||y+dy<0||x+dx>=w||y+dy>=h)continue;
+        const q=p+dy*w+dx,c=seed[q];
+        if(c<0||c===color||!interiorCore[q])continue;
+        const distance=dx*dx+dy*dy,old=local.get(c);
+        if(!old||distance<old.distance)local.set(c,{q,dx,dy,distance,rgb:interiorSeed[q]?[rgb[3*q],rgb[3*q+1],rgb[3*q+2]]:palette[c].rgb});
+      }
+      const candidates=[...local.values()];
+      let alias=false;
+      for(let a=0;a<candidates.length&&!alias;a++)for(let b=a+1;b<candidates.length;b++) {
+        const A=candidates[a],B=candidates[b];
+        if(A.dx*B.dx+A.dy*B.dy>=0)continue;
+        const D=B.rgb.map((v,c)=>v-A.rgb[c]),den=D.reduce((s,v)=>s+v*v,0);
+        if(den<sq(80))continue;
+        const t=D.reduce((s,v,c)=>s+(rgb[3*p+c]-A.rgb[c])*v,0)/den;
+        if(t<=.05||t>=.95)continue;
+        const error=D.reduce((s,v,c)=>s+sq(rgb[3*p+c]-A.rgb[c]-t*v),0);
+        if(error<=aliasResidualLimit) {
+          alias=true;
+          break;
+        }
+      }
+      if(alias) {
+        seed[p]=-1;
+        uncertain.push(p);
+      }
     }
     const near=new Float64Array(k),nearPixel=new Int32Array(k);let threePaintPixels=0,weakPaintPixels=0;
     for(const p of uncertain) {
@@ -353,27 +545,49 @@ function createTracer() {
       }
       const candidates=[];for(let j=0;j<k;j++)if(Number.isFinite(near[j]))candidates.push(j);
       if(!candidates.length)continue;
-      let score=Infinity,win=labels[p];
+      let score=Infinity,bestResidual=Infinity,win=labels[p],mixture=null;
+
+      // A gradient's nearest interior sample supplies its local RGB endpoint;
+      // the palette representative can be too far away to explain its AA ramp.
+
+      const localRGB=color=>{
+        const pixel=nearPixel[color];
+        return interiorSeed[pixel]?[rgb[3*pixel],rgb[3*pixel+1],rgb[3*pixel+2]]:palette[color].rgb;
+      };
       const v=[rgb[3*p],rgb[3*p+1],rgb[3*p+2]];
       for(let u=0;u<candidates.length;u++) {
-        const a=candidates[u],A=palette[a].rgb;
+        const a=candidates[u],A=localRGB(a);
         const single=v.reduce((s,x,c)=>s+sq(x-A[c]),0)+near[a]*3;
-        if(single<score){score=single;win=a;}
+        if(single<score) {
+          score=single;
+          bestResidual=single-near[a]*3;
+          win=a;
+          mixture=null;
+        }
         for(let z=u+1;z<candidates.length;z++) {
-          const b=candidates[z],B=palette[b].rgb,d=B.map((x,c)=>x-A[c]);
+          const b=candidates[z],B=localRGB(b),d=B.map((x,c)=>x-A[c]);
           const den=d.reduce((s,x)=>s+x*x,0);if(!den)continue;
           const t=clamp(v.reduce((s,x,c)=>s+(x-A[c])*d[c],0)/den,0,1);
           const e=v.reduce((s,x,c)=>s+sq(x-A[c]-t*d[c]),0)+3*(near[a]+near[b]);
-          if(e<score){score=e;win=t<.5?a:b;}
+          if(e<score){
+            score=e;
+            bestResidual=e-3*(near[a]+near[b]);
+            win=t<.5?a:b;
+
+            // Preserve locally calibrated coverage for the boundary sampler.
+
+            mixture=interiorSeed[nearPixel[a]]||interiorSeed[nearPixel[b]]?
+              {paints:[{color:a,weight:1-t,seed:nearPixel[a]},{color:b,weight:t,seed:nearPixel[b]}],residual:e-3*(near[a]+near[b])}:null;
+          }
         }
       }
       // Thin outlines and T-junctions can put three real paints in ONE pixel.
       // A two-paint-only decoder can erase that outline even with a good palette.
       // Admit an interior barycentric solution only when nearby paint evidence
       // and the RGB residual support it; do not extrapolate outside the triangle.
-      const local=candidates.slice().sort((a,b)=>near[a]-near[b]).slice(0,5);let mixture=null;
+      const local=candidates.slice().sort((a,b)=>near[a]-near[b]).slice(0,5);
       for(let i=0;i<local.length;i++)for(let j=i+1;j<local.length;j++)for(let z=j+1;z<local.length;z++) {
-        const ids=[local[i],local[j],local[z]],A=palette[ids[0]].rgb,B=palette[ids[1]].rgb,C=palette[ids[2]].rgb;
+        const ids=[local[i],local[j],local[z]],A=localRGB(ids[0]),B=localRGB(ids[1]),C=localRGB(ids[2]);
         const u=B.map((x,c)=>x-A[c]),d=C.map((x,c)=>x-A[c]),q=v.map((x,c)=>x-A[c]);
         let uu=0,dd=0,ud=0,uq=0,dq=0;
         for(let c=0;c<3;c++){uu+=u[c]*u[c];dd+=d[c]*d[c];ud+=u[c]*d[c];uq+=u[c]*q[c];dq+=d[c]*q[c];}
@@ -385,23 +599,61 @@ function createTracer() {
         const error=residual+3*sorted[0]+1.5*sorted[1]+sorted[2]+12;
         if(error>=score)continue;
         const dominant=weights.indexOf(Math.max(...weights));
-        score=error;win=ids[dominant];mixture={paints:ids.map((color,i)=>({color,weight:weights[i],seed:nearPixel[color]})),residual};
+        score=error;
+        bestResidual=residual;
+        win=ids[dominant];
+        mixture={paints:ids.map((color,i)=>({color,weight:weights[i],seed:nearPixel[color]})),residual};
       }
       // A narrow stroke can have no nearly pure seed within the search radius.
       // Do not force its pixels into a demonstrably worse mixture of unrelated
       // neighbors. Require coherent local RGB-nearest evidence AND a substantial
       // residual advantage. Black/white mixtures still beat a spurious blue
       // assignment, even when perceptual nearest-color happens to prefer blue.
+      // Compare RGB residuals alone: seed distance must not manufacture a color
+      // advantage that promotes an otherwise well-explained antialias fringe.
+
       const candidate=direct[p];
-      if(!Number.isFinite(near[candidate])&&directError[p]+3*sq(Math.max(9,noise))<score) {
+      if(!Number.isFinite(near[candidate])&&directError[p]+3*sq(Math.max(9,noise))<bestResidual) {
         let support=0;
         for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++)if((dx||dy)&&x+dx>=0&&x+dx<w&&y+dy>=0&&y+dy<h&&direct[p+dy*w+dx]===candidate)support++;
         if(support>=2){win=candidate;mixture=null;weakPaintPixels++;}
       }
-      if(mixture){mixtures.set(p,mixture);threePaintPixels++;}
+      if(mixture){mixtures.set(p,mixture);if(mixture.paints.length===3)threePaintPixels++;}
       if(win!==labels[p]){labels[p]=win;relabeledPixels++;}
     }
     return {relabeledPixels,uncertainPixels:uncertain.length,threePaintPixels,weakPaintPixels,mixtures};
+  }
+
+  function resolveSourceCoverage(labels,w,h,model) {
+    const n=labels.length,sourceSeeds=new Int16Array(n).fill(-1),mixtures=new Map();
+    const near=new Float64Array(3),nearPixel=new Int32Array(3),fits=model.coverages;
+    let relabeledPixels=0,uncertainPixels=0,threePaintPixels=0;
+    for(let p=0;p<n;p++) {
+      const {weights,winner:win}=fits.get(model.keyAt(p));
+      if(weights[win]>=.95)sourceSeeds[p]=win;
+      else uncertainPixels++;
+      if(labels[p]!==win){labels[p]=win;relabeledPixels++;}
+    }
+    for(let p=0;p<n;p++) {
+      const fit=fits.get(model.keyAt(p)),colors=fit.paints;
+      if(colors.length<2)continue;
+      const x=p%w,y=Math.floor(p/w);near.fill(Infinity);nearPixel.fill(-1);
+      // Seeds locate the side of a third paint for boundary sampling. The
+      // verified coverage determines ownership; distance is not allowed to
+      // erase a low-contrast narrow paint in favor of a worse RGB fit.
+      for(const radius of [3,6,12]) {
+        for(let dy=-radius;dy<=radius;dy++)for(let dx=-radius;dx<=radius;dx++) {
+          if(x+dx<0||x+dx>=w||y+dy<0||y+dy>=h)continue;
+          const q=p+dy*w+dx,color=sourceSeeds[q];if(color<0)continue;
+          const distance=dx*dx+dy*dy;if(distance<near[color]){near[color]=distance;nearPixel[color]=q;}
+        }
+        if(colors.every(paint=>nearPixel[paint.color]>=0))break;
+      }
+      if(colors.some(paint=>nearPixel[paint.color]<0))continue;
+      mixtures.set(p,{paints:colors.map(paint=>({...paint,seed:nearPixel[paint.color]})),residual:fit.residual});
+      if(colors.length===3)threePaintPixels++;
+    }
+    return {relabeledPixels,uncertainPixels,threePaintPixels,weakPaintPixels:0,mixtures};
   }
 
   function foldSourceAliases(rgb,labels,palette,correction,aliases,w) {
@@ -709,7 +961,7 @@ function createTracer() {
     }
     return {ids,list};
   }
-  function removeSpeckles(labels,w,h,minArea,palette,preserveDetails=false) {
+  function removeSpeckles(labels,w,h,minArea,palette,preserveDetails,mixtures) {
     let removed=0;
     if(minArea<=1)return removed;
     for(let pass=0;pass<3;pass++) {
@@ -732,10 +984,21 @@ function createTracer() {
       const replace=new Map();
       for(const [a,m] of adj) {
         let winner=-1,best=-Infinity;
+        const recipients=new Map();
         for(const [b,edges] of m) {
-          // Only merge uphill in size (and deterministically on ties): no cycles.
+          const color=list[b].color,recipient=recipients.get(color);
+          if(!recipient)recipients.set(color,{id:b,edges});
+          else {
+            recipient.edges+=edges;
+            if(list[b].size>list[recipient.id].size||list[b].size===list[recipient.id].size&&b<recipient.id)recipient.id=b;
+          }
+        }
+        for(const [color,{id:b,edges}] of recipients) {
+          // Replacing by a paint joins every adjacent component of that paint.
+          // Count its complete boundary support before choosing one uphill
+          // component to anchor the acyclic replacement graph.
           if(list[b].size<list[a].size||(list[b].size===list[a].size&&b>a))continue;
-          const color=list[b].color,delta=color<0?1:cd(palette[list[a].color].lab,palette[color].lab);
+          const delta=color<0?1:cd(palette[list[a].color].lab,palette[color].lab);
           const score=edges/(1+delta*2);if(score>best){winner=b;best=score;}
         }
         if(winner>=0)replace.set(a,winner);
@@ -743,6 +1006,9 @@ function createTracer() {
       if(!replace.size)break;
       const target=a=>{let k=0;while(replace.has(a)&&k++<list.length)a=replace.get(a);return list[a].color;};
       for(let p=0;p<labels.length;p++)if(replace.has(ids[p])){labels[p]=target(ids[p]);removed++;}
+      // Coverage records locate paint sides using seeds from before cleanup.
+      // Reuse this pass's component labels to discard changed pixels and seeds.
+      for(const [pixel,mixture] of mixtures)if(labels[pixel]!==list[ids[pixel]].color||mixture.paints.some(paint=>labels[paint.seed]!==list[ids[paint.seed]].color))mixtures.delete(pixel);
     }
     return removed;
   }
@@ -2324,7 +2590,7 @@ function createTracer() {
     const autoRecoveryRegions=5000,maxRegions=20000;
     const regionLimitError=()=>Error(`More than 20,000 regions (${faces.length.toLocaleString('en-US')} detected). Reduce the working size or clean up unwanted speckles.`);
     const started=Date.now();progress('Denoising and finding flat colors');
-    const {rgb,opaque,alpha}=prepare(data,w,h,opts.noise),{palette,labels,relabeledPixels:decodedRelabeledPixels=0,uncertainPixels=0,recoveredPaints=0,threePaintPixels=0,weakPaintPixels=0,mixtures=new Map()}=quantize(rgb,opaque,w,h,opts.colors,opts.noise,opts.preserveDetails,alpha,opts.noise>0?data:null);
+    const {rgb,opaque,alpha}=prepare(data,w,h,opts.noise),{palette,labels,relabeledPixels:decodedRelabeledPixels=0,uncertainPixels=0,recoveredPaints=0,weakPaintPixels=0,mixtures=new Map()}=quantize(rgb,opaque,w,h,opts.colors,opts.noise,opts.preserveDetails,alpha,opts.noise>0?data:null);
     progress('Separating regions and removing small speckles');
     let autoRecovery={pixels:0,fragments:0};
     if(!opts.colors&&opts.noise>0&&opts.minArea>1) {
@@ -2336,7 +2602,7 @@ function createTracer() {
         autoRecovery=recoverAutoFragments(data,labels,ids,faces,palette,w,h,opts.noise,mixtures);
       }
     }
-    const removedPixels=removeSpeckles(labels,w,h,opts.minArea,palette,opts.preserveDetails);
+    const removedPixels=removeSpeckles(labels,w,h,opts.minArea,palette,opts.preserveDetails,mixtures);
     let {ids,list:faces}=components(labels,w,h);
     if(faces.length>maxRegions)throw regionLimitError();
     const sourceRelabeledPixels=refineSourceOwnership(data,labels,ids,faces,palette,w,h,opts.noise,mixtures);
@@ -2345,7 +2611,8 @@ function createTracer() {
       if(faces.length>maxRegions)throw regionLimitError();
     }
     const relabeledPixels=decodedRelabeledPixels+sourceRelabeledPixels+autoRecovery.pixels;
-    const retainedThreePaintPixels=sourceRelabeledPixels||autoRecovery.pixels?[...mixtures.values()].filter(mixture=>mixture.paints.length===3).length:threePaintPixels;
+    let retainedThreePaintPixels=0;
+    for(const mixture of mixtures.values())if(mixture.paints.length===3)retainedThreePaintPixels++;
     let background=-1;
     if(opts.removeBackground){const border=new Map();const add=p=>{border.set(labels[p],(border.get(labels[p])||0)+1);};
       for(let x=0;x<w;x++){add(x);if(h>1)add((h-1)*w+x);}for(let y=1;y<h-1;y++){add(y*w);if(w>1)add(y*w+w-1);}
