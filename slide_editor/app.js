@@ -11,9 +11,62 @@
     const requestedSlide = Number(location.hash.slice(1));
     const starter = {
         name: "presentation",
-        markdown: "<!-- layout: generic | section: Your presentation -->\n# Make room for your ideas.\n\nWrite in **slides.md**. Design in **slides.css**.\n\nOpen a presentation ZIP to continue an existing deck, or start editing here.\n\n<!-- notes -->\nSpeaker notes belong after the notes marker. They never appear on the slide.\n",
-        css: "/* Presentation-only overrides.\n   The tool supplies neutral defaults for a 1600 × 900 canvas.\n   Add your rules here; the editor interface is kept separate. */\n",
-        assets: new Map(),
+        markdown: `<!-- layout: cover | section: Your presentation | logo: images/logo.svg | logo-alt: Example logo -->
+# Make room for your ideas.
+
+Write in **slides.md**. Design in **slides.css**.
+
+### Start with your story
+Keep the source, design and logo together in one presentation ZIP.
+
+<!-- notes -->
+Speaker notes belong after the notes marker. They never appear on the slide.
+
+---
+
+<!-- layout: generic | section: Make it yours | logo: images/logo.svg | logo-alt: Example logo -->
+# Make it your own.
+
+Change the palette, type and spacing in **slides.css**. The commented token overrides apply to both slides.
+
+> [!CALLOUT] One design, every slide
+> Change the accent color or panel radius and see the result here.
+
+Replace **images/logo.svg** in the downloaded ZIP with your own logo. The logo metadata places it in the top-right corner of each slide.
+
+<!-- notes -->
+Repeat the logo and logo-alt metadata on every slide that should show your logo. Add slides with a line containing three dashes.
+`,
+        css: `/* Deck-wide colors. Change these tokens to match your brand. */
+:root {
+    --paper: #ffffff;
+    --ink: #183142;
+    --muted: #526875;
+    --surface: #eef5f6;
+    --rule: #c7dadd;
+    --accent: #087f8c;
+    --on-accent: #ffffff;
+
+    /* Typography and component shape apply across the deck. */
+    --display: system-ui, sans-serif;
+    --body: system-ui, sans-serif;
+    --type-scale: 0.95;
+    --component-radius: 12px;
+}
+
+/* Target a component when tokens alone are not enough. */
+.brand {
+    width: 166px;
+    height: 54px;
+}
+`,
+        assets: new Map([
+            ["images/logo.svg", new TextEncoder().encode(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 166 54">
+    <rect x="2" y="11" width="32" height="32" rx="8" fill="#087f8c"/>
+    <path d="M10 27h16M18 19v16" stroke="#fff" stroke-width="3" stroke-linecap="round"/>
+    <text x="45" y="32" fill="#183142" font-family="system-ui, sans-serif" font-size="16" font-weight="700">YOUR LOGO</text>
+</svg>`)],
+        ]),
     };
     let frameDoc, printDoc, slides = [], current = 0, ready = false, busy = false;
     let assets = new Map(), assetUrls = new Map();
@@ -22,20 +75,10 @@
     let lastGoodMarkdown = "", lastGoodCss = "", renderValid = true;
     let dirty = false, importTicket = 0;
     let resolvedStyle = null, fontRevision = 0, fontsReady = Promise.resolve();
-    const makeDocument = () => document.implementation.createHTMLDocument("Slides");
-    let buildDoc = makeDocument();
+    const diagramObservers = new Map();
 
-    function node(tag, className, text) {
-        const result = buildDoc.createElement(tag);
-        if (className) result.className = className;
-        if (text !== undefined) result.textContent = text;
-        return result;
-    }
-
-    function svgNode(tag, attributes) {
-        const result = buildDoc.createElementNS("http://www.w3.org/2000/svg", tag);
-        for (const [key, value] of Object.entries(attributes)) result.setAttribute(key, String(value));
-        return result;
+    function refreshDiagrams() {
+        for (const observer of diagramObservers.values()) observer.refresh();
     }
 
     function notice(message, error = false) {
@@ -117,7 +160,6 @@
     }
 
     const urlsFor = files => presentationAssets.urlsFor(files);
-    const resolveAsset = (reference, urls = assetUrls) => presentationAssets.resolve(reference, urls).url;
 
     function fontRules(sheet) {
         const result = [];
@@ -225,338 +267,16 @@
             if (version !== fontRevision) return;
             const faces = [frameDoc, printDoc].flatMap(doc => [...doc.fonts]);
             await Promise.allSettled(faces.map(face => face.load()));
-            if (version === fontRevision) refreshFontDiagnostics();
+            if (version === fontRevision) {
+                refreshFontDiagnostics();
+                refreshDiagrams();
+            }
         });
         refreshFontDiagnostics();
+        refreshDiagrams();
     }
 
-    function sanitizedRoot(markdown, prefix, urls) {
-        const root = node("div");
-        // The renderer runs in an inert document: images cannot issue requests
-        // before their URLs have been resolved or removed.
-        root.innerHTML = window.parseMarkdownToHTML(markdown, { headingIdPrefix: prefix });
-        for (const el of $$("*", root)) {
-            for (const attr of [...el.attributes]) {
-                if (/^on/i.test(attr.name)) el.removeAttribute(attr.name);
-            }
-            if (el.hasAttribute("style")) {
-                const align = el.getAttribute("style").match(/^\s*text-align:\s*(left|right|center);?\s*$/i);
-                if (align) el.classList.add("align-" + align[1].toLowerCase());
-                el.removeAttribute("style");
-            }
-            el.removeAttribute("srcset");
-            if (el.hasAttribute("src")) {
-                const resolved = resolveAsset(el.getAttribute("src"), urls);
-                if (resolved) el.setAttribute("src", resolved);
-                else {
-                    el.removeAttribute("src");
-                    el.setAttribute("data-missing-asset", "true");
-                }
-            }
-            if (el.tagName === "A") {
-                const href = el.getAttribute("href") || "";
-                if (/^(https?:|mailto:)/i.test(href)) {
-                    el.setAttribute("target", "_blank");
-                    el.setAttribute("rel", "noopener noreferrer");
-                } else if (!href.startsWith("#")) el.removeAttribute("href");
-            }
-        }
-        return root;
-    }
-
-    function splitSlides(markdown) {
-        const parts = [], lines = [];
-        let fence = null;
-        for (const line of markdown.replace(/\r\n?/g, "\n").split("\n")) {
-            const match = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
-            if (match) {
-                if (!fence) fence = match[1];
-                else if (match[1][0] === fence[0] && match[1].length >= fence.length && /^\s*$/.test(match[2])) fence = null;
-            }
-            if (!fence && /^\s*---\s*$/.test(line)) {
-                if (lines.join("\n").trim()) parts.push(lines.join("\n").trim());
-                lines.length = 0;
-            } else lines.push(line);
-        }
-        if (lines.join("\n").trim()) parts.push(lines.join("\n").trim());
-        return parts;
-    }
-
-    function parseSlide(raw) {
-        const meta = { layout: "generic", section: "" };
-        const match = raw.match(/^\s*<!--\s*(layout:[\s\S]*?)-->/);
-        if (match) {
-            const keys = new Set(["layout", "section", "footer", "unit", "lang", "logo", "logo-alt", "stat-label"]);
-            for (const entry of match[1].split("|")) {
-                const colon = entry.indexOf(":");
-                const key = entry.slice(0, colon).trim();
-                if (colon > 0 && keys.has(key)) meta[key] = entry.slice(colon + 1).trim();
-            }
-            if (!/^[a-z][a-z0-9_-]*$/i.test(meta.layout)) throw new Error("Use a simple class name for the slide layout.");
-            raw = raw.slice(match[0].length);
-        }
-        // A notes marker inside a fenced code example is literal text.
-        let fence = null, position = 0, notesAt = -1;
-        for (const line of raw.split("\n")) {
-            const match = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
-            if (match) {
-                if (!fence) fence = match[1];
-                else if (match[1][0] === fence[0] && match[1].length >= fence.length && /^\s*$/.test(match[2])) fence = null;
-            }
-            if (!fence && /^\s*<!--\s*notes\s*-->\s*$/.test(line)) {
-                notesAt = position;
-                break;
-            }
-            position += line.length + 1;
-        }
-        const body = (notesAt < 0 ? raw : raw.slice(0, notesAt)).trim();
-        const notes = notesAt < 0 ? "" : raw.slice(raw.indexOf("\n", notesAt) < 0 ? raw.length : raw.indexOf("\n", notesAt) + 1).trim();
-        return { meta, body, notes };
-    }
-
-    function take(root, selector) {
-        const found = $(selector, root);
-        if (found) found.remove();
-        return found;
-    }
-
-    function groups(root, className) {
-        const result = [];
-        let group;
-        for (const child of [...root.children]) {
-            if (child.tagName === "H3" || !group) {
-                group = node("section", className);
-                result.push(group);
-            }
-            group.append(child);
-        }
-        return result;
-    }
-
-    function numeric(text, unit = "number") {
-        if (typeof text !== "string") throw new Error("A chart needs labels in column 1 and values in column 2.");
-        if (unit === "duration") {
-            const minutes = text.match(/(\d+)\s*min/), seconds = text.match(/(\d+)\s*s\b/);
-            if (!minutes && !seconds) throw new Error("Format a duration like \"4 min 03 s\".");
-            return Number(minutes?.[1] || 0) * 60 + Number(seconds?.[1] || 0);
-        }
-        const normalized = text.replace(/[^0-9,.\-]/g, "");
-        if (!/[0-9]/.test(normalized)) throw new Error("Invalid chart value: " + text);
-        const value = Number(unit === "decimal" ? normalized.replace(/,/g, "") : normalized.replace(/\./g, "").replace(",", "."));
-        if (!Number.isFinite(value) || value < 0) throw new Error("Invalid chart value: " + text);
-        return value;
-    }
-
-    function rowsOf(table) {
-        if (!table) throw new Error("This layout needs a Markdown table.");
-        const rows = $$("tbody tr", table).map(row => [...row.cells].map(cell => cell.textContent.trim()));
-        if (rows.length < 2) throw new Error("This layout needs at least two table rows.");
-        return rows;
-    }
-
-    function barChart(table, unit) {
-        const rows = rowsOf(table), values = rows.map(row => numeric(row[1], unit));
-        const maximum = Math.max(...values, 1);
-        const chart = node("figure", "comparison-chart");
-        chart.setAttribute("aria-label", rows.map(row => row.join(": ")).join("; "));
-        chart.append(node("figcaption", "sr-only", "Comparison. Each bar starts at zero."));
-        rows.forEach((row, index) => {
-            const container = node("div", "chart-row" + (index === 0 ? " focal" : ""));
-            const labels = node("div", "chart-label-line");
-            labels.append(node("span", "chart-label", row[0]), node("span", "chart-value", row[1]));
-            const track = node("div", "chart-bar-container");
-            const svg = svgNode("svg", {
-                class: "chart-track",
-                viewBox: "0 0 1000 61",
-                preserveAspectRatio: "none",
-                "aria-hidden": "true",
-            });
-            svg.append(svgNode("rect", {
-                class: "chart-bar",
-                x: 0,
-                y: 0,
-                width: values[index] / maximum * 1000,
-                height: 61,
-                rx: 8,
-            }));
-            track.append(svg);
-            container.append(labels, track);
-            if (row[2]) container.append(node("div", "chart-detail", row[2]));
-            chart.append(container);
-        });
-        return chart;
-    }
-
-    function pieChart(table, unit) {
-        const rows = rowsOf(table), values = rows.map(row => numeric(row[1], unit));
-        const total = values.reduce((sum, value) => sum + value, 0);
-        if (total <= 0) throw new Error("Pie chart values must add up to more than zero.");
-        const figure = node("figure", "pie-chart-figure");
-        figure.setAttribute("aria-label", rows.map((row, i) => `${row[0]}: ${row[1]} (${Math.round(values[i] / total * 100)}%)`).join("; "));
-        const container = node("div", "pie-chart-container");
-        const svg = svgNode("svg", {
-            class: "pie-svg",
-            viewBox: "-105 -105 210 210",
-            "aria-hidden": "true",
-        });
-        let angle = -Math.PI / 2;
-        values.forEach((value, index) => {
-            const arc = value / total * Math.PI * 2;
-            const className = "pie-slice series-" + (index % 6 + 1);
-            if (arc >= 2 * Math.PI - 0.000001) svg.append(svgNode("circle", {
-                class: className,
-                cx: 0,
-                cy: 0,
-                r: 100,
-            }));
-            else if (arc > 0) {
-                const end = angle + arc;
-                svg.append(svgNode("path", {
-                    class: className,
-                    d: `M 0 0 L ${100 * Math.cos(angle)} ${100 * Math.sin(angle)} A 100 100 0 ${arc > Math.PI ? 1 : 0} 1 ${100 * Math.cos(end)} ${100 * Math.sin(end)} Z`,
-                }));
-            }
-            angle += arc;
-        });
-        const legend = node("div", "pie-legend");
-        rows.forEach((row, index) => {
-            const item = node("div", "pie-legend-item"), header = node("div", "pie-legend-header");
-            const labels = node("div", "pie-legend-label-wrap");
-            const dot = node("span", "pie-legend-dot series-" + (index % 6 + 1));
-            dot.setAttribute("aria-hidden", "true");
-            labels.append(dot, node("span", "pie-legend-label", row[0]));
-            const value = node("div", "pie-legend-value-wrap"),
-                percentage = values[index] / total * 100;
-            value.append(node("span", "pie-legend-value", row[1]), node("span", "pie-legend-percent", percentage > 0 && percentage < 1 ? "(< 1 %)" : `(${Math.round(percentage)} %)`));
-            header.append(labels, value);
-            item.append(header);
-            if (row[2]) item.append(node("div", "pie-legend-detail", row[2]));
-            legend.append(item);
-        });
-        container.append(svg, legend);
-        figure.append(container);
-        return figure;
-    }
-
-    function sizeFlow(table) {
-        const flow = node("div", "size-flow");
-        rowsOf(table).slice(0, 2).forEach((row, index) => {
-            if (index) {
-                const arrow = node("span", "size-arrow", "→");
-                arrow.setAttribute("aria-hidden", "true");
-                flow.append(arrow);
-            }
-            const block = node("div", "size-step"), match = row[1].match(/^([\d.,]+)\s*(.*)$/);
-            const value = node("div", "size-step-value", match ? match[1] : row[1]);
-            if (match?.[2]) value.append(node("small", "", match[2]));
-            block.append(node("div", "size-step-label", row[0]), value);
-            flow.append(block);
-        });
-        return flow;
-    }
-
-    function buildSlide(data, index, total, urls) {
-        const { meta } = data;
-        const root = sanitizedRoot(data.body, `s${index + 1}-`, urls);
-        const title = take(root, ":scope > h1");
-        if (!title) throw new Error(`Slide ${index + 1} needs a title beginning with #.`);
-        title.classList.add("slide-title");
-        const titleClone = title.cloneNode(true);
-        $$("br", titleClone).forEach(br => br.replaceWith(" "));
-        const titleText = titleClone.textContent.replace(/\s+/g, " ").trim();
-        const slide = node("section", "slide " + meta.layout);
-        slide.id = "slide-" + (index + 1);
-        slide.hidden = true;
-        slide.setAttribute("role", "group");
-        slide.setAttribute("aria-roledescription", "slide");
-        slide.setAttribute("aria-label", `${index + 1} / ${total}: ${titleText}`);
-        if (meta.lang) slide.lang = meta.lang;
-        const top = node("header", "slide-top");
-        top.append(node("div", "slide-kicker", meta.section));
-        if (meta.logo) {
-            const url = resolveAsset(meta.logo, urls);
-            if (url) {
-                const image = node("img", "brand");
-                image.src = url;
-                image.alt = meta["logo-alt"] || "";
-                image.width = 166;
-                image.height = 54;
-                top.append(image);
-            }
-        }
-        slide.append(top, title);
-        const note = take(root, ":scope > .note");
-        if (note) note.classList.add("slide-note");
-        const subtitle = () => {
-            const p = take(root, ":scope > p");
-            if (p) {
-                p.classList.add("slide-subtitle");
-                slide.append(p);
-            }
-        };
-        if (meta.layout === "cover") {
-            subtitle();
-            const columns = node("div", "cover-columns");
-            columns.append(...groups(root, "cover-section"));
-            slide.append(columns);
-        } else if (meta.layout === "caveat") {
-            const panel = node("div", "caveat-panel");
-            panel.append(...root.children);
-            slide.append(panel);
-        } else if (meta.layout === "metric" || meta.layout === "metric-pie") {
-            const layout = node("div", "metric-layout"), stat = node("div", "metric-stat");
-            const heading = take(root, ":scope > h2"), p = take(root, ":scope > p");
-            if (heading) stat.append(heading);
-            if (p) stat.append(p);
-            const table = $("table", root);
-            layout.append(stat, meta.layout === "metric-pie" ? pieChart(table, meta.unit) : barChart(table, meta.unit));
-            slide.append(layout);
-        } else if (meta.layout === "quality") {
-            subtitle();
-            const table = take(root, ".table-container") || take(root, "table");
-            if (!table) throw new Error(`Slide ${index + 1}: the quality layout needs a table.`);
-            table.classList.add("quality-table");
-            $$("thead th", table).forEach(cell => cell.setAttribute("scope", "col"));
-            slide.append(table);
-        } else if (meta.layout === "result") {
-            subtitle();
-            const summary = node("div", "result-summary"), stat = node("div", "result-stat");
-            const heading = take(root, ":scope > h2");
-            if (heading) stat.append(heading);
-            if (meta["stat-label"]) stat.append(node("div", "stat-label", meta["stat-label"]));
-            summary.append(stat, sizeFlow($("table", root)));
-            take(root, ".table-container") || take(root, "table");
-            slide.append(summary);
-            const columns = node("div", "result-columns");
-            columns.append(...groups(root, "result-section"));
-            slide.append(columns);
-        } else {
-            const body = node("div", "generic-content");
-            body.append(...root.children);
-            slide.append(body);
-        }
-        if (note) slide.append(note);
-        const footer = node("footer", "slide-footer");
-        footer.append(node("span", "slide-source", meta.footer || ""), node("span", "slide-counter", `${String(index + 1).padStart(2, "0")} / ${String(total).padStart(2, "0")}`));
-        slide.append(footer);
-        const notes = sanitizedRoot(data.notes || "No speaker notes for this slide.", `notes-${index + 1}-`, urls);
-        return {
-            node: slide,
-            title: titleText,
-            section: meta.section,
-            notes,
-            lang: meta.lang || "en",
-        };
-    }
-
-    function build(markdown, urls = assetUrls) {
-        if (new Blob([markdown]).size > presentationZip.limits.entry) throw new Error("Markdown is larger than 16 MiB.");
-        const parts = splitSlides(markdown);
-        if (!parts.length) throw new Error("Add a slide beginning with # to preview your presentation.");
-        if (parts.length > 250) throw new Error("A presentation can contain at most 250 slides.");
-        buildDoc = makeDocument();
-        return parts.map((raw, i) => buildSlide(parseSlide(raw), i, parts.length, urls));
-    }
+    const build = (markdown, urls = assetUrls) => presentationRenderer.build(markdown, urls);
 
     function commit(next, markdown, css, index = current) {
         // Build first and commit only after validation. A broken edit never
@@ -635,6 +355,7 @@
         $("#notes-content").replaceChildren(...[...slides[current].notes.childNodes].map(child => child.cloneNode(true)));
         $("#notes-content").lang = slides[current].lang;
         refreshFontDiagnostics();
+        refreshDiagrams();
         $$("#overview-list button").forEach((button, i) => button.setAttribute("aria-current", String(i === current)));
         try {
             history.replaceState(null, "", "#" + (current + 1));
@@ -1079,8 +800,14 @@
         if (!doc) throw new Error("The slide preview could not be initialized.");
         doc.fonts.addEventListener("loadingdone", refreshFontDiagnostics);
         doc.fonts.addEventListener("loadingerror", refreshFontDiagnostics);
-        if (printing) doc.documentElement.dataset.print = "true";
+        if (printing) {
+            doc.documentElement.dataset.print = "true";
+            // Print media can change node dimensions immediately before capture.
+            // Recompute synchronously using that document's current layout.
+            doc.defaultView.addEventListener("beforeprint", () => presentationDiagramDom.refresh(doc));
+        }
         else frameInteractions(doc);
+        diagramObservers.set(doc, presentationDiagramDom.observe(doc));
         return doc;
     }
 
@@ -1093,6 +820,7 @@
         await printDoc.fonts.ready;
         await Promise.all($$("img", printDoc).map(image => image.decode?.().catch(() => {
         }) || Promise.resolve()));
+        presentationDiagramDom.refresh(printDoc);
         $("#print-frame").contentWindow.focus();
         $("#print-frame").contentWindow.print();
     }
@@ -1202,7 +930,10 @@
         }
     });
     window.addEventListener("beforeprint", () => {
-        if (ready) updatePreview();
+        if (ready) {
+            updatePreview();
+            refreshDiagrams();
+        }
     });
     window.addEventListener("beforeunload", event => {
         if (ready && (savedRevision < revision || storageFailed) && exportedRevision < revision) {

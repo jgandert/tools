@@ -1,0 +1,23 @@
+/* A single optional deck stylesheet; no external fonts or runtime assets. */
+:root {
+    --paper: #ffffff;
+    --ink: #183142;
+    --muted: #526875;
+    --surface: #eef5f6;
+    --rule: #c7dadd;
+    --accent: #087f8c;
+    --on-accent: #ffffff;
+    --display: system-ui, sans-serif;
+    --body: system-ui, sans-serif;
+    --type-scale: 0.95;
+    --component-gap: 24px;
+    --component-padding: 24px;
+    --component-radius: 16px;
+    --connector-color: #087f8c;
+    --connector-width: 3px;
+    --connector-radius: 12px;
+}
+
+/* Detailed rules refine individual components without a second theme file. */
+.faq-item { --component-radius: 24px; }
+.icon-folder { color: var(--accent); }

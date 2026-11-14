@@ -1,0 +1,18 @@
+{
+  "name": "slide-editor-checks",
+  "version": "1.0.0",
+  "private": true,
+  "type": "commonjs",
+  "description": "Development checks for the dependency-free presentation editor.",
+  "scripts": {
+    "test": "node --test tests/asset-loader.test.cjs tests/source.test.js tests/text-protection.test.js tests/layouts.test.js tests/diagram.test.js tests/diagram-dom.test.js tests/markdown-lists.test.js tests/renderer.test.js tests/review.test.js tests/zip-roundtrip.test.js",
+    "test:browser": "node --test export.browser.test.js tests/presentation.browser.test.js"
+  },
+  "engines": {
+    "node": "^22.22.2 || ^24.15.0 || >=26.0.0"
+  },
+  "devDependencies": {
+    "jsdom": "31.0.0",
+    "playwright": "1.62.1"
+  }
+}

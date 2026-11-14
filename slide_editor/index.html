@@ -258,7 +258,13 @@
         }
 
         #print-frame {
-            display: none;
+            position: fixed;
+            left: -20000px;
+            top: 0;
+            width: 1600px;
+            border: 0;
+            visibility: hidden;
+            pointer-events: none;
         }
 
         @media (max-width: 899px) {
@@ -311,6 +317,8 @@
 
             #print-frame {
                 display: block;
+                position: static;
+                visibility: visible;
                 border: 0;
                 width: 1600px;
             }
@@ -515,15 +523,62 @@
             <p>Optional first-line metadata: <code>&lt;!-- layout: cover | section: Intro | footer:
                 Source | lang: en --&gt;</code>. Layouts: <code>generic</code>, <code>cover</code>,
                 <code>caveat</code>, <code>metric</code>, <code>metric-pie</code>,
-                <code>quality</code> and <code>result</code>. Additional metadata: <code>logo</code>,
+                <code>quality</code>, <code>result</code>, <code>columns</code>, <code>cards</code>,
+                <code>numbered-list</code>, <code>timeline</code>, <code>roadmap</code>,
+                <code>tree</code> and <code>faq</code>. Additional metadata: <code>logo</code>,
                 <code>logo-alt</code>, <code>stat-label</code>, <code>unit: number</code>, <code>unit:
                     decimal</code> or <code>unit: duration</code>.</p>
+            <p>Columns, cards, timelines, roadmaps and FAQs group heading-started blocks. The
+                shallowest heading level below the slide title starts each block; deeper headings
+                stay in that block. Cards accept <code>numbered: true</code>; cards and roadmaps
+                accept <code>columns: 1</code> through <code>4</code>. Extra blocks continue on the
+                next row. Roadmaps connect consecutive phases with arrows automatically. Use an ordinary ordered list with indented supporting paragraphs for
+                <code>numbered-list</code>, or nested lists for <code>tree</code>. New layouts keep
+                quotations in their authored positions.</p>
+            <p>Optional treatments: <code>icons: folders</code> for trees, <code>bubbles: true</code>
+                for FAQs, and <code>list: warning</code>
+                for ordinary warning lists. <code>[Q1](#date)</code> adds an optional event label.
+                Dates never sort events or determine phase widths.</p>
+            <h4>Content components and identifiers</h4>
+            <p>Use <code>[3](#badge)</code>, <code>[Ready](#dot-accent)</code>,
+                <code>[Cycle](#circle)</code> or <code>[Done](#icon-check)</code> for reusable
+                components. Available icons: folder, file, check, cross, arrow-right, info,
+                warning and star. Alert blocks beginning with <code>&gt; [!CALLOUT]</code>,
+                <code>&gt; [!BUBBLE]</code> or <code>&gt; [!WARNING]</code> remain in content flow.</p>
+            <p><code>ABC-123</code> and <code>blub-blab-11</code> stay together automatically.
+                Protect any occurrence with <code>[a formatted phrase](#nowrap)</code>. Optional
+                deck-wide additions go before the first slide:
+                <code>&lt;!-- text-protection: {"words":["Acme Cloud"],"patterns":["SDK-*"]} --&gt;</code>.
+                Patterns match entire tokens and allow one wildcard: <code>*</code> for letters/digits,
+                <code>?</code> for one letter/digit, or <code>#</code> for digits. Source characters
+                stay unchanged. Long protected tokens can still exceed the available space.</p>
+            <h4>Source diagrams</h4>
+            <p>Use one fenced <code>diagram</code> extension. Place nodes explicitly, then connect
+                named sides. Node descriptions are Markdown lines prefixed with <code>|</code>.</p>
+            <pre><code>```diagram
+node a "Source" at 40,100
+  | Keep **readable** content.
+node b "Result" at 540,100 variant accent
+edge a.right -&gt; b.left label "Build"
+```</code></pre>
+            <p>Optional variants: light, dark, accent, optional. Connections support side positions
+                such as <code>a.right@0.25</code>, shared <code>via x=420</code> or named bundles,
+                explicit <code>bends</code>, <code>arrows end|both|none</code>, and <code>dashed</code>.
+                Groups surround referenced member IDs. See <code>PRESENTATION_FORMAT.md</code>
+                for complete grammar and examples. There is no dragging or automatic obstacle avoidance.</p>
             <h4>Styling slides</h4>
             <p>The slide document has a fixed 1600 × 900 canvas. Target <code>.slide</code>, <code>.slide-title</code>,
                 <code>.slide-top</code>, <code>.slide-footer</code> and the layout classes. Change
                 <code>--paper</code>, <code>--ink</code>, <code>--accent</code>,
                 <code>--display</code> and <code>--body</code> on <code>:root</code>. Your
                 stylesheet is applied after the neutral slide defaults and cannot style this editor.
+                <code>--type-scale</code> changes the default type scale;
+                <code>--component-gap</code>, <code>--component-padding</code>,
+                <code>--component-radius</code> and <code>--component-border-width</code> style shared
+                components. Charts use <code>--series-1</code> through <code>--series-6</code>;
+                connections use <code>--connector-color</code> and <code>--connector-width</code>.
+                Detailed CSS can target stable component classes. Canvas dimensions, visibility,
+                and page breaks remain fixed.
             </p>
             <p>Relative <code>url(...)</code> references and Markdown images resolve to files in the
                 ZIP. Scripts, remote images, external stylesheets and CSS imports are blocked in
@@ -555,7 +610,9 @@
     <meta http-equiv="Content-Security-Policy"
           content="default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src blob: data:; font-src blob: data:; media-src blob: data:; base-uri 'none'; form-action 'none'">
     <style id="slide-defaults">
+        @layer slide-mechanics;
         :root {
+            /* Public brand contract. Deck CSS can override tokens or component rules. */
             --paper: #ffffff;
             --ink: #20232a;
             --muted: #59616e;
@@ -564,8 +621,57 @@
             --context: #cbd1d9;
             --accent: #455b78;
             --accent-text: var(--accent);
+            --on-accent: #ffffff;
+            --warning-accent: #9a4b0b;
+            --warning-color: #713b11;
+            --warning-bg: #fff4e6;
             --display: system-ui, sans-serif;
             --body: system-ui, sans-serif;
+            --mono: ui-monospace, Consolas, monospace;
+            --type-scale: 1;
+            --font-body: calc(28px * var(--type-scale));
+            --font-small: calc(20px * var(--type-scale));
+            --font-title: calc(73px * var(--type-scale));
+            --font-title-cover: calc(90px * var(--type-scale));
+            --font-h2: calc(44px * var(--type-scale));
+            --font-h3: calc(30px * var(--type-scale));
+            --font-stat: calc(145px * var(--type-scale));
+            --font-number: calc(43px * var(--type-scale));
+            --font-code: calc(24px * var(--type-scale));
+            --font-table: calc(26px * var(--type-scale));
+            --font-caption: calc(19px * var(--type-scale));
+            --font-footer: calc(16px * var(--type-scale));
+            --line-height: 1.45;
+            --heading-line-height: 1.16;
+            --weight-body: 300;
+            --weight-heading: 800;
+            --weight-strong: 700;
+            --space-xs: 8px;
+            --space-sm: 16px;
+            --space-md: 24px;
+            --space-lg: 40px;
+            --space-xl: 64px;
+            --slide-padding-top: 140px;
+            --slide-padding-inline: 88px;
+            --slide-padding-bottom: 100px;
+            --header-top: 40px;
+            --footer-bottom: 33px;
+            --layout-gap: var(--space-lg);
+            --layout-content-gap: var(--layout-gap);
+            --column-gap: var(--space-xl);
+            --component-gap: var(--space-md);
+            --component-padding: var(--space-md);
+            --component-radius: 16px;
+            --component-border-width: 1px;
+            --component-bg: var(--surface);
+            --component-color: var(--ink);
+            --table-padding-block: 18px;
+            --table-padding-inline: var(--space-md);
+            --chart-radius: 8px;
+            --connector-color: var(--accent);
+            --connector-width: 3px;
+            --connector-radius: 12px;
+            --connector-dash: 9 7;
             color-scheme: light;
         }
 
@@ -583,7 +689,7 @@
         body {
             color: var(--ink);
             background: var(--paper);
-            font: 300 28px/1.45 var(--body);
+            font: var(--weight-body) var(--font-body)/var(--line-height) var(--body);
         }
 
         [hidden] {
@@ -602,32 +708,32 @@
             width: 1600px;
             height: 900px;
             overflow: hidden;
-            padding: 140px 88px 100px;
+            padding: var(--slide-padding-top) var(--slide-padding-inline) var(--slide-padding-bottom);
             color: var(--ink);
             background: var(--paper);
         }
 
-        h1, h2, h3, p, ul, figure {
+        h1, h2, h3, h4, h5, h6, p, ul, ol, figure {
             margin: 0;
         }
 
         h1, h2 {
             font-family: var(--display);
-            font-weight: 800;
+            font-weight: var(--weight-heading);
         }
 
         h3 {
-            font-size: 30px;
-            font-weight: 700;
+            font-size: var(--font-h3);
+            font-weight: var(--weight-strong);
         }
 
         p, li {
-            font-size: 28px;
-            line-height: 1.45;
+            font-size: var(--font-body);
+            line-height: var(--line-height);
         }
 
         strong {
-            font-weight: 700;
+            font-weight: var(--weight-strong);
         }
 
         a {
@@ -635,7 +741,7 @@
         }
 
         code, pre {
-            font-family: ui-monospace, Consolas, monospace;
+            font-family: var(--mono);
         }
 
         code {
@@ -643,8 +749,8 @@
         }
 
         pre {
-            font-size: 24px;
-            padding: 24px;
+            font-size: var(--font-code);
+            padding: var(--component-padding);
             background: var(--surface);
             white-space: pre-wrap;
             overflow-wrap: anywhere;
@@ -658,16 +764,16 @@
 
         mark {
             padding: 0.015em 0.13em 0.045em;
-            color: var(--paper);
+            color: var(--on-accent);
             background: var(--accent);
-            border-radius: 0.12em;
+            border-radius: calc(var(--component-radius) / 4);
             box-decoration-break: clone;
             -webkit-box-decoration-break: clone;
         }
 
         .slide-title {
-            font-size: 73px;
-            line-height: 1.16;
+            font-size: var(--font-title);
+            line-height: var(--heading-line-height);
         }
 
         .slide-title code {
@@ -678,9 +784,9 @@
 
         .slide-top {
             position: absolute;
-            top: 40px;
-            left: 88px;
-            right: 88px;
+            top: var(--header-top);
+            left: var(--slide-padding-inline);
+            right: var(--slide-padding-inline);
             height: 60px;
             display: flex;
             align-items: center;
@@ -688,9 +794,9 @@
         }
 
         .slide-kicker {
-            font-size: 19px;
+            font-size: var(--font-caption);
             line-height: 1.4;
-            font-weight: 700;
+            font-weight: var(--weight-strong);
             letter-spacing: 0.12em;
             text-transform: uppercase;
         }
@@ -704,40 +810,40 @@
 
         .slide-footer {
             position: absolute;
-            left: 88px;
-            right: 88px;
-            bottom: 33px;
+            left: var(--slide-padding-inline);
+            right: var(--slide-padding-inline);
+            bottom: var(--footer-bottom);
             display: flex;
             align-items: center;
             justify-content: space-between;
-            gap: 24px;
+            gap: var(--component-gap);
             padding-top: 15px;
-            border-top: 1px solid var(--rule);
-            font-size: 16px;
+            border-top: var(--component-border-width) solid var(--rule);
+            font-size: var(--font-footer);
             line-height: 1.4;
             color: var(--muted);
         }
 
         .slide-counter {
-            font-size: 18px;
+            font-size: calc(var(--font-footer) * 1.125);
             white-space: nowrap;
             font-variant-numeric: tabular-nums;
         }
 
         .slide-subtitle {
-            margin-top: 24px;
+            margin-top: var(--component-gap);
             color: var(--muted);
-            font-size: 27px;
+            font-size: var(--font-body);
         }
 
         .slide-note {
             position: absolute;
-            left: 88px;
-            right: 88px;
-            bottom: 93px;
+            left: var(--slide-padding-inline);
+            right: var(--slide-padding-inline);
+            bottom: calc(var(--slide-padding-bottom) - 7px);
             color: var(--muted);
-            font-size: 19px;
-            line-height: 1.45;
+            font-size: var(--font-caption);
+            line-height: var(--line-height);
         }
 
         .note {
@@ -747,15 +853,15 @@
         }
 
         .generic-content {
-            margin-top: 40px;
+            margin-top: var(--header-top);
         }
 
         .generic-content > * + * {
-            margin-top: 24px;
+            margin-top: var(--component-gap);
         }
 
         .generic-content h2 {
-            font-size: 44px;
+            font-size: var(--font-h2);
         }
 
         .generic-content img {
@@ -769,19 +875,19 @@
         table {
             width: 100%;
             border-collapse: collapse;
-            font-size: 26px;
+            font-size: var(--font-table);
             line-height: 1.35;
         }
 
         th, td {
-            padding: 18px 24px;
-            border-bottom: 1px solid var(--rule);
+            padding: var(--table-padding-block) var(--table-padding-inline);
+            border-bottom: var(--component-border-width) solid var(--rule);
             vertical-align: top;
             text-align: left;
         }
 
         th {
-            font-weight: 700;
+            font-weight: var(--weight-strong);
         }
 
         .align-left {
@@ -797,69 +903,69 @@
         }
 
         .cover .slide-title {
-            font-size: 90px;
+            font-size: var(--font-title-cover);
         }
 
         .cover-columns {
             display: grid;
-            grid-template-columns: 1fr 1fr;
-            gap: 80px;
-            margin-top: 72px;
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+            gap: calc(var(--column-gap) * 1.25);
+            margin-top: calc(var(--layout-gap) * 1.8);
         }
 
         .cover-section {
             border-top: 3px solid var(--accent);
-            padding-top: 24px;
+            padding-top: var(--component-padding);
         }
 
         .cover-section h3 {
-            margin-bottom: 18px;
+            margin-bottom: var(--space-sm);
         }
 
         .caveat-panel {
-            margin-top: 86px;
-            padding-top: 36px;
+            margin-top: calc(var(--layout-gap) * 2.15);
+            padding-top: calc(var(--component-padding) * 1.5);
             border-top: 2px solid var(--rule);
         }
 
         .caveat-panel h2 {
-            font: 700 34px/1.3 var(--body);
+            font: var(--weight-strong) calc(var(--font-h3) * 1.13)/1.3 var(--body);
         }
 
         .caveat-panel p {
-            margin-top: 23px;
+            margin-top: var(--component-gap);
         }
 
         .caveat .slide-note {
             position: static;
-            font-size: 28px;
-            margin: 56px 0 0;
+            font-size: var(--font-body);
+            margin: calc(var(--layout-gap) * 1.4) 0 0;
         }
 
         .metric-layout {
             display: grid;
             grid-template-columns: 440px 1fr;
-            gap: 41px;
+            gap: var(--layout-gap);
             align-items: center;
-            margin-top: 68px;
+            margin-top: calc(var(--layout-gap) * 1.7);
         }
 
         .metric-stat h2 {
-            font-size: 145px;
+            font-size: var(--font-stat);
             line-height: 1.15;
             white-space: nowrap;
         }
 
         .metric-stat p {
             max-width: 370px;
-            margin-top: 16px;
+            margin-top: var(--space-sm);
             color: var(--muted);
         }
 
         .comparison-chart {
             display: flex;
             flex-direction: column;
-            gap: 36px;
+            gap: calc(var(--component-gap) * 1.5);
             width: 100%;
         }
 
@@ -867,18 +973,18 @@
             display: flex;
             align-items: baseline;
             justify-content: space-between;
-            gap: 28px;
-            margin-bottom: 14px;
+            gap: var(--component-gap);
+            margin-bottom: var(--space-sm);
         }
 
         .chart-label {
-            font-size: 26px;
-            font-weight: 700;
+            font-size: var(--font-table);
+            font-weight: var(--weight-strong);
             line-height: 1.35;
         }
 
         .chart-value {
-            font: 800 43px/1.15 var(--display);
+            font: var(--weight-heading) var(--font-number)/1.15 var(--display);
             font-variant-numeric: tabular-nums;
             white-space: nowrap;
         }
@@ -890,6 +996,7 @@
         }
 
         .chart-bar {
+            rx: var(--chart-radius);
             fill: var(--context);
         }
 
@@ -898,8 +1005,8 @@
         }
 
         .chart-detail {
-            margin-top: 12px;
-            font-size: 20px;
+            margin-top: calc(var(--space-xs) * 1.5);
+            font-size: var(--font-small);
             line-height: 1.3;
             color: var(--muted);
         }
@@ -907,7 +1014,7 @@
         .pie-chart-container {
             display: flex;
             align-items: center;
-            gap: 52px;
+            gap: calc(var(--column-gap) * 0.8125);
         }
 
         .pie-svg {
@@ -916,99 +1023,106 @@
             flex-shrink: 0;
         }
 
-        .pie-slice {
+        .pie-svg .pie-slice {
+            fill: var(--pie-series-color);
             stroke: var(--paper);
-            stroke-width: 2.5;
+            stroke-width: calc(var(--component-border-width) * 2.5);
             stroke-linejoin: round;
         }
 
         .pie-legend {
             display: flex;
             flex-direction: column;
-            gap: 24px;
+            gap: var(--component-gap);
             flex-grow: 1;
         }
 
         .pie-legend-header {
             display: flex;
             justify-content: space-between;
-            gap: 20px;
-            border-bottom: 1px solid var(--rule);
-            padding-bottom: 8px;
+            align-items: baseline;
+            gap: var(--component-gap);
         }
 
         .pie-legend-label-wrap, .pie-legend-value-wrap {
             display: flex;
             align-items: baseline;
-            gap: 14px;
+            gap: var(--space-sm);
         }
 
-        .pie-legend-dot {
+        .pie-legend .pie-legend-label-wrap {
+            gap: var(--space-sm);
+        }
+
+        .pie-legend .pie-legend-dot {
+            background: var(--pie-series-color);
             display: inline-block;
             width: 14px;
             height: 14px;
             flex-shrink: 0;
-            border-radius: 3px;
+            border-radius: var(--component-radius);
         }
 
         .pie-legend-label {
-            font-size: 26px;
-            font-weight: 700;
+            color: var(--pie-series-color);
+            font-size: var(--font-table);
+            font-weight: var(--weight-strong);
         }
 
         .pie-legend-value {
-            font: 800 40px/1.15 var(--display);
+            font: var(--weight-heading) var(--font-table)/var(--line-height) var(--display);
             white-space: nowrap;
         }
 
         .pie-legend-percent {
-            font-size: 22px;
+            font-size: var(--font-small);
             color: var(--muted);
             white-space: nowrap;
         }
 
         .pie-legend-detail {
-            font-size: 20px;
+            margin-top: calc(var(--space-xs) / 2);
+            margin-left: calc(14px + var(--space-sm));
+            font-size: var(--font-small);
             color: var(--muted);
-            padding-left: 28px;
         }
 
         .series-1 {
-            fill: #455b78;
-            background-color: #455b78;
+            fill: var(--series-1, var(--accent));
+            background-color: var(--series-1, var(--accent));
         }
 
         .series-2 {
-            fill: #65788f;
-            background-color: #65788f;
+            fill: var(--series-2, oklch(from var(--accent) l c calc(h + 60)));
+            background-color: var(--series-2, oklch(from var(--accent) l c calc(h + 60)));
         }
 
         .series-3 {
-            fill: #8594a7;
-            background-color: #8594a7;
+            fill: var(--series-3, oklch(from var(--accent) l c calc(h + 120)));
+            background-color: var(--series-3, oklch(from var(--accent) l c calc(h + 120)));
         }
 
         .series-4 {
-            fill: #a3aebd;
-            background-color: #a3aebd;
+            fill: var(--series-4, oklch(from var(--accent) l c calc(h + 180)));
+            background-color: var(--series-4, oklch(from var(--accent) l c calc(h + 180)));
         }
 
         .series-5 {
-            fill: #bbc3ce;
-            background-color: #bbc3ce;
+            fill: var(--series-5, oklch(from var(--accent) l c calc(h + 240)));
+            background-color: var(--series-5, oklch(from var(--accent) l c calc(h + 240)));
         }
 
         .series-6 {
-            fill: #d4d9e0;
-            background-color: #d4d9e0;
+            fill: var(--series-6, oklch(from var(--accent) l c calc(h + 300)));
+            background-color: var(--series-6, oklch(from var(--accent) l c calc(h + 300)));
         }
 
         .quality .slide-title {
-            font-size: 68px;
+            font-size: calc(var(--font-title) * 0.93);
         }
 
         .quality-table {
-            margin-top: 37px;
+            margin-top: var(--layout-gap);
         }
 
         .quality table {
@@ -1018,29 +1132,29 @@
         .quality th:first-child, .quality td:first-child {
             width: 235px;
             padding-left: 0;
-            font-size: 23px;
-            font-weight: 700;
+            font-size: var(--font-small);
+            font-weight: var(--weight-strong);
         }
 
         .result .slide-title {
-            font-size: 72px;
+            font-size: var(--font-title);
         }
 
         .result-summary {
             display: grid;
             grid-template-columns: 440px 1fr;
-            gap: 55px;
+            gap: var(--column-gap);
             align-items: center;
-            margin-top: 24px;
+            margin-top: var(--component-gap);
         }
 
         .result-stat h2 {
-            font-size: 145px;
+            font-size: var(--font-stat);
             line-height: 1.1;
         }
 
         .stat-label {
-            font-size: 23px;
+            font-size: var(--font-small);
             color: var(--muted);
             margin-top: 4px;
         }
@@ -1048,24 +1162,24 @@
         .size-flow {
             display: grid;
             grid-template-columns: 1fr 54px 1fr;
-            gap: 22px;
+            gap: var(--component-gap);
             align-items: center;
         }
 
         .size-step-label {
-            font-size: 23px;
+            font-size: var(--font-small);
             color: var(--muted);
-            margin-bottom: 14px;
+            margin-bottom: var(--space-sm);
         }
 
         .size-step-value {
-            font: 800 59px/1.15 var(--display);
+            font: var(--weight-heading) calc(var(--font-number) * 1.37)/1.15 var(--display);
             white-space: nowrap;
         }
 
         .size-step-value small {
             display: block;
-            font: 300 24px/1.4 var(--body);
+            font: var(--weight-body) var(--font-small)/var(--line-height) var(--body);
             color: var(--muted);
             margin-top: 7px;
         }
@@ -1075,28 +1189,28 @@
         }
 
         .size-arrow {
-            font-size: 43px;
+            font-size: var(--font-number);
             color: var(--muted);
         }
 
         .result-columns {
             display: grid;
-            grid-template-columns: 1fr 1fr;
-            gap: 65px;
-            margin-top: 30px;
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+            gap: var(--column-gap);
+            margin-top: var(--layout-gap);
         }
 
         .result-section {
-            padding-top: 19px;
+            padding-top: var(--component-padding);
             border-top: 2px solid var(--rule);
         }
 
         .result-section h3 {
-            margin-bottom: 11px;
+            margin-bottom: var(--space-sm);
         }
 
         .result-section p {
-            font-size: 26px;
+            font-size: var(--font-table);
             line-height: 1.4;
         }
 
@@ -1108,60 +1222,489 @@
             clip-path: inset(50%);
             white-space: nowrap;
         }
+
+        .protected-token {
+            white-space: nowrap;
+            overflow-wrap: normal;
+            word-break: normal;
+            hyphens: none;
+        }
+    </style>
+    <style id="slide-components">
+/* Stable primitives shared by layouts, chart labels, and diagram nodes. */
+.content-panel {
+    padding: var(--component-padding, 24px);
+    color: var(--component-color, var(--ink));
+    background: var(--component-bg, var(--surface));
+    border: var(--component-border-width, 1px) solid var(--rule);
+    border-radius: var(--component-radius, 12px);
+    min-width: 0;
+}
+.content-title {
+    font-family: var(--display);
+    font-size: var(--font-h3, 30px);
+    line-height: var(--heading-line-height, 1.2);
+    font-weight: 700;
+}
+.content-panel > * + *, .content-column > * + *, .timeline-event > * + * {
+    margin-top: calc(var(--component-gap, 24px) / 2);
+}
+.content-panel :is(ul, ol), .content-column :is(ul, ol), .timeline-event :is(ul, ol) {
+    padding-left: 1.3em;
+}
+.component-badge, .component-circle {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 auto;
+    min-width: 1.8em;
+    min-height: 1.8em;
+    padding: 0.2em;
+    border-radius: 50%;
+    background: var(--badge-bg, var(--accent));
+    color: var(--badge-color, var(--on-accent, var(--paper)));
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    line-height: 1;
+    text-align: center;
+    vertical-align: middle;
+}
+.component-circle {
+    width: var(--circle-size, 4em);
+    min-width: 0;
+    aspect-ratio: 1;
+    min-height: 0;
+    padding: 0.5em;
+    line-height: 1.1;
+    overflow-wrap: anywhere;
+    background: var(--circle-bg, var(--component-bg, var(--surface)));
+    color: var(--circle-color, var(--component-color, var(--ink)));
+    border: var(--component-border-width, 1px) solid var(--rule);
+}
+.component-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4em;
+    vertical-align: middle;
+}
+.component-dot {
+    display: inline-block;
+    width: var(--dot-size, 0.5em);
+    height: var(--dot-size, 0.5em);
+    flex: 0 0 auto;
+    border-radius: 50%;
+    background: currentColor;
+}
+.component-dot.component-accent { color: var(--accent); }
+.component-dot.component-muted { color: var(--muted); }
+.component-dot.component-ink { color: var(--ink); }
+.component-dot.series-1 { background: var(--series-1, var(--accent)); }
+.component-dot.series-2 { background: var(--series-2, oklch(from var(--accent) l c calc(h + 60))); }
+.component-dot.series-3 { background: var(--series-3, oklch(from var(--accent) l c calc(h + 120))); }
+.component-dot.series-4 { background: var(--series-4, oklch(from var(--accent) l c calc(h + 180))); }
+.component-dot.series-5 { background: var(--series-5, oklch(from var(--accent) l c calc(h + 240))); }
+.component-dot.series-6 { background: var(--series-6, oklch(from var(--accent) l c calc(h + 300))); }
+.component-icon {
+    display: inline-block;
+    width: 1em;
+    height: 1em;
+    flex: 0 0 auto;
+    vertical-align: -0.1em;
+}
+.component-date {
+    display: inline-block;
+    color: var(--muted);
+    font-family: var(--body);
+    font-size: var(--font-small, 20px);
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+}
+.component-callout {
+    margin-block: var(--component-gap, 24px);
+    border-color: var(--accent);
+}
+.callout-title { display: block; }
+.callout-title > .component-icon { margin-right: 0.4em; }
+.component-bubble { position: relative; }
+.component-bubble::after {
+    content: "";
+    position: absolute;
+    left: var(--component-padding, 24px);
+    bottom: -0.4em;
+    width: 0.75em;
+    height: 0.75em;
+    background: var(--component-bg, var(--surface));
+    border-bottom: var(--component-border-width, 1px) solid;
+    border-right: var(--component-border-width, 1px) solid;
+    border-color: inherit;
+    transform: rotate(45deg);
+}
+.component-warning {
+    --component-bg: var(--warning-bg, var(--surface));
+    --component-color: var(--warning-color, var(--ink));
+    border-color: var(--warning-accent, var(--accent));
+}
+.component-warning-list {
+    padding: var(--component-padding, 24px);
+    padding-left: calc(var(--component-padding, 24px) + 1.2em);
+    color: var(--component-color);
+    background: var(--component-bg);
+    border: var(--component-border-width, 1px) solid var(--warning-accent, var(--accent));
+    border-radius: var(--component-radius, 12px);
+}
+.component-warning-list > li::marker { color: var(--warning-accent, var(--accent)); }
+
+.layout-content { margin-top: var(--layout-content-gap, 32px); }
+.layout-preface { margin-bottom: var(--component-gap, 24px); }
+.layout-preface > * + * { margin-top: calc(var(--component-gap, 24px) / 2); }
+.columns-blocks, .cards-blocks, .roadmap-blocks {
+    display: grid;
+    gap: var(--component-gap, 24px);
+    align-items: stretch;
+}
+.layout-cols-1 { grid-template-columns: minmax(0, 1fr); }
+.layout-cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.layout-cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.layout-cols-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.content-column {
+    min-width: 0;
+    border-top: var(--component-border-width, 1px) solid var(--rule);
+    padding-top: var(--component-padding, 24px);
+}
+.card-heading {
+    display: flex;
+    align-items: baseline;
+    gap: calc(var(--component-gap, 24px) / 2);
+}
+.card-heading .component-badge { font-size: var(--font-small, 20px); }
+.card-heading .content-title { min-width: 0; }
+
+.numbered-list-content > * + * { margin-top: var(--component-gap, 24px); }
+ol.numbered-statements {
+    padding: 0;
+    list-style: none;
+}
+.numbered-statements > .numbered-statement {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: var(--component-gap, 24px);
+    align-items: start;
+}
+.numbered-statements > .numbered-statement + .numbered-statement {
+    margin-top: var(--component-gap, 24px);
+}
+.numbered-statement > .component-badge { font-size: var(--font-small, 20px); }
+.numbered-statement-body > * + * { margin-top: calc(var(--component-gap, 24px) / 2); }
+.numbered-statement-body > p:first-child { font-weight: 700; }
+.numbered-statement-body > p ~ p { color: var(--muted); }
+.numbered-statement-body :is(ul, ol) { padding-left: 1.3em; }
+.numbered-statements.component-warning-list { padding: var(--component-padding, 24px); }
+
+.timeline-blocks { padding-left: 0.35em; }
+.timeline-event {
+    position: relative;
+    min-width: 0;
+    padding: 0 0 var(--component-gap, 24px) calc(var(--component-padding, 24px) + 0.5em);
+    border-left: var(--connector-width, 2px) solid transparent;
+}
+.timeline-event::before {
+    content: "";
+    position: absolute;
+    left: calc(0px - var(--connector-width, 2px));
+    top: calc(0.35em + var(--dot-size, 0.5em) / 2);
+    bottom: calc(-0.35em - var(--dot-size, 0.5em) / 2);
+    border-left: var(--connector-width, 2px) solid var(--connector-color, var(--rule));
+}
+.timeline-event:last-child { padding-bottom: 0; }
+.timeline-event:last-child::before { content: none; }
+.timeline-marker {
+    position: absolute;
+    left: calc(-0.25em - var(--connector-width, 2px) / 2);
+    top: 0.35em;
+}
+.timeline-event > .content-title { margin-top: 0; }
+:is(.timeline-event, .roadmap-phase) .content-title > .component-date {
+    display: block;
+    margin-bottom: 0.35em;
+}
+.roadmap-blocks {
+    position: relative;
+    isolation: isolate;
+    gap: calc(var(--component-gap, 24px) * 2);
+}
+.roadmap-phase { position: relative; z-index: 2; }
+.roadmap-phase > .content-title { margin-top: 0; }
+.faq-blocks { display: grid; gap: var(--component-gap, 24px); }
+.faq-item.component-bubble { margin-bottom: 0.5em; }
+.faq-answer > * + * { margin-top: calc(var(--component-gap, 24px) / 2); }
+
+.tree-content > * + * { margin-top: var(--component-gap, 24px); }
+.tree-root, .tree-branches { list-style: none; }
+.tree-root { padding-left: 0; }
+.tree-branches {
+    margin-left: 0.45em;
+    padding-left: 1.35em;
+    border-left: var(--connector-width, 2px) solid var(--connector-color, var(--rule));
+}
+.tree-item { position: relative; }
+.tree-item + .tree-item { margin-top: calc(var(--component-gap, 24px) / 3); }
+.tree-item > .tree-branches { margin-top: calc(var(--component-gap, 24px) / 3); }
+.tree-branches > .tree-item::before {
+    content: "";
+    position: absolute;
+    left: -1.35em;
+    top: 0.65em;
+    width: 0.95em;
+    border-top: var(--connector-width, 2px) solid var(--connector-color, var(--rule));
+}
+.tree-icon { margin-right: 0.35em; color: var(--accent); }
+
+        .layout-content .note {
+            padding-left: var(--component-padding);
+            border-left: var(--component-border-width) solid var(--rule);
+            margin-block: calc(var(--component-gap) / 2);
+        }
+        .layout-remainder { margin-top: var(--component-gap); }
+        .layout-remainder > * + * { margin-top: var(--component-gap); }
+    </style>
+    <style id="slide-diagrams">
+/* Merge into the shared slide stylesheet, after component primitives. */
+.source-diagram {
+    position: relative;
+    margin: 0;
+    color: var(--ink);
+    font: var(--font-small)/var(--line-height) var(--body);
+}
+.diagram-caption {
+    margin-bottom: var(--component-gap);
+}
+.diagram-canvas {
+    position: relative;
+    width: var(--diagram-width);
+    height: var(--diagram-height);
+    margin-inline: auto;
+    transform: translateX(var(--diagram-offset-x, 0px));
+    padding: 0;
+    border: 0;
+    isolation: isolate;
+}
+.diagram-route-metrics {
+    position: absolute;
+    width: var(--connector-radius, 10px);
+    height: var(--diagram-connector-gap, 24px);
+    visibility: hidden;
+    pointer-events: none;
+}
+.diagram-node {
+    position: absolute;
+    z-index: 2;
+    left: var(--diagram-x);
+    top: var(--diagram-y);
+    width: var(--diagram-node-width);
+    border-width: calc(var(--component-border-width) * 4);
+    /* Thicker borders occupy padding space so text and ports stay aligned. */
+    padding: max(0px, calc(var(--component-padding) - var(--component-border-width) * 2));
+    min-width: 0;
+    margin: 0;
+    overflow-wrap: anywhere;
+}
+.diagram-node-title {
+    font-size: var(--font-h3);
+    line-height: var(--line-height);
+}
+.diagram-node-body {
+    margin-top: calc(var(--component-gap) / 2);
+}
+.diagram-node-body :is(p, li, h1, h2, h3, h4, h5, h6, table, pre) {
+    font-size: inherit;
+    line-height: inherit;
+}
+.diagram-node-body > * + * {
+    margin-top: calc(var(--component-gap) / 2);
+}
+.diagram-node-body :is(ul, ol) {
+    padding-left: 1.2em;
+}
+.diagram-node-body :is(img, video) {
+    max-width: 100%;
+}
+.diagram-variant-light {
+    --component-bg: var(--surface);
+    --component-color: var(--ink);
+}
+.diagram-variant-dark {
+    --component-bg: var(--ink);
+    --component-color: var(--paper);
+}
+.diagram-variant-accent {
+    --component-bg: var(--accent);
+    --component-color: var(--on-accent);
+}
+.diagram-variant-optional {
+    --component-bg: var(--paper);
+    --component-color: var(--muted);
+    border-style: dashed;
+}
+.diagram-node:is(.diagram-variant-dark, .diagram-variant-accent) a {
+    color: inherit;
+}
+.diagram-node:is(.diagram-variant-dark, .diagram-variant-accent) {
+    border-color: var(--component-bg);
+}
+.diagram-group {
+    position: absolute;
+    z-index: 0;
+    left: var(--diagram-group-x, 0px);
+    top: var(--diagram-group-y, 0px);
+    width: var(--diagram-group-width, 0px);
+    height: var(--diagram-group-height, 0px);
+    border-style: solid;
+    border-width: calc(var(--component-border-width) * 2);
+    border-radius: var(--component-radius);
+    background: var(--component-bg);
+    color: var(--component-color);
+    pointer-events: none;
+}
+.diagram-group, .diagram-node.diagram-variant-optional {
+    border-color: color-mix(in oklab, oklch(from var(--muted) l calc(c * 0.2) h) 75%, var(--paper));
+}
+.diagram-group.diagram-variant-optional {
+    border-style: dashed;
+}
+.diagram-group-title {
+    padding: 0 var(--diagram-group-padding);
+    padding-bottom: calc(var(--component-gap) / 3);
+    margin-top: var(--diagram-group-padding);
+    font-size: var(--font-small);
+    line-height: var(--line-height);
+    white-space: nowrap;
+}
+.diagram-connectors {
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    overflow: visible;
+    pointer-events: none;
+}
+.diagram-edge {
+    fill: none;
+    stroke: var(--connector-color);
+    stroke-width: var(--connector-width);
+    stroke-linecap: round;
+    stroke-linejoin: round;
+}
+.diagram-edge-dashed {
+    stroke-dasharray: var(--connector-dash);
+}
+.diagram-arrow {
+    fill: var(--connector-color);
+    stroke: none;
+}
+.diagram-edge-label {
+    position: absolute;
+    z-index: 3;
+    left: var(--diagram-label-x, 0px);
+    top: var(--diagram-label-y, 0px);
+    transform: translate(-50%, -50%);
+    max-width: 220px;
+    padding: 2px 8px;
+    border-radius: var(--component-radius);
+    background: var(--paper);
+    color: var(--ink);
+    font: var(--font-small)/var(--line-height) var(--body);
+    text-align: center;
+    overflow-wrap: anywhere;
+    pointer-events: none;
+}
+.diagram-connections {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
+}
+
     </style>
     <style id="slide-custom"></style>
     <!-- Display/printing invariants are separate from presentation design. -->
     <style id="slide-invariants">
-        [hidden] {
-            display: none !important;
-        }
-
-        html[data-print="true"], html[data-print="true"] body, html[data-print="true"] #deck {
-            height: auto;
-            overflow: visible;
-        }
-
-        html[data-print="true"] .slide {
-            display: block !important;
-            position: relative;
-            inset: auto;
-            width: 1600px;
-            height: 900px;
-            break-after: page;
-            page-break-after: always;
-        }
-
-        html[data-print="true"] .slide:last-child {
-            break-after: auto;
-            page-break-after: auto;
-        }
-
-        @page {
-            size: 1600px 900px;
-            margin: 0;
-        }
-
-        @media print {
+        /* Important rules in the first declared layer protect canvas mechanics
+           while ordinary deck CSS retains control of visual design. */
+        @layer slide-mechanics {
             html, body, #deck {
+                width: 1600px !important;
+                height: 900px !important;
+                margin: 0 !important;
+                display: block !important;
+                transform: none !important;
+                zoom: 1 !important;
+                column-count: 1 !important;
+                overflow: hidden !important;
+            }
+            #deck {
+                position: relative !important;
+            }
+            .slide {
+                box-sizing: border-box !important;
+                position: absolute !important;
+                inset: 0 !important;
+                width: 1600px !important;
+                min-width: 1600px !important;
+                max-width: 1600px !important;
+                height: 900px !important;
+                min-height: 900px !important;
+                max-height: 900px !important;
+                margin: 0 !important;
+                overflow: hidden !important;
+                transform: none !important;
+                zoom: 1 !important;
+            }
+            [hidden] { display: none !important; }
+            .slide:not([hidden]) { display: block !important; }
+            html[data-print="true"], html[data-print="true"] body, html[data-print="true"] #deck {
                 height: auto !important;
                 overflow: visible !important;
             }
-
-            .slide, .slide[hidden] {
+            html[data-print="true"] .slide {
                 display: block !important;
-                position: relative;
-                inset: auto;
-                width: 1600px;
-                height: 900px;
-                break-after: page;
-                page-break-after: always;
-                print-color-adjust: exact;
-                -webkit-print-color-adjust: exact;
+                position: relative !important;
+                inset: auto !important;
+                break-before: auto !important;
+                page-break-before: auto !important;
+                break-inside: avoid !important;
+                break-after: page !important;
+                page-break-after: always !important;
             }
-
-            .slide:last-child {
-                break-after: auto;
-                page-break-after: auto;
+            html[data-print="true"] .slide:last-child {
+                break-after: auto !important;
+                page-break-after: auto !important;
+            }
+            @page { size: 1600px 900px !important; margin: 0 !important; }
+            @media print {
+                html, body, #deck {
+                    height: auto !important;
+                    overflow: visible !important;
+                }
+                .slide, .slide[hidden] {
+                    display: block !important;
+                    position: relative !important;
+                    inset: auto !important;
+                    break-before: auto !important;
+                page-break-before: auto !important;
+                break-inside: avoid !important;
+                    break-after: page !important;
+                    page-break-after: always !important;
+                    print-color-adjust: exact;
+                    -webkit-print-color-adjust: exact;
+                }
+                .slide:last-child {
+                    break-after: auto !important;
+                    page-break-after: auto !important;
+                }
             }
         }
     </style>
@@ -1169,9 +1712,15 @@
 <iframe id="print-frame" title="All slides for printing" sandbox="allow-same-origin allow-modals"
         referrerpolicy="no-referrer" aria-hidden="true" tabindex="-1"></iframe>
 <script src="../one.js"></script>
-<script src="md-renderer.js"></script>
+<script src="../md-renderer.js"></script>
 <script src="zip-reader.js"></script>
 <script src="asset-loader.js"></script>
+<script src="source.js"></script>
+<script src="text-protection.js"></script>
+<script src="layouts.js"></script>
+<script src="diagram.js"></script>
+<script src="diagram-dom.js"></script>
+<script src="slide-renderer.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
