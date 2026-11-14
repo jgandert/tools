@@ -561,6 +561,17 @@ function isListBlockBoundary(line) {
         /^\s*(?:\[(?:TOC|toc|\[toc\]|_TOC_|\[_TOC_\])\]|<!--\s*toc\s*-->)\s*$/i.test(line.trim());
 }
 
+function getHtmlBlockMatch(line) {
+    return line.match(/^\s{0,3}<(details|summary|section|article|figure|figcaption|blockquote|table|thead|tbody|tfoot|tr|th|td|ul|ol|li|dl|dt|dd|audio|video|picture|div|p|a)\b[^>]*>/i);
+}
+
+function getSetextHeadingLevel(line, nextLine) {
+    if (!nextLine || !line.trim() || /^\s{0,3}(?:[-*+]|\d+[.)]|>|\|)/.test(line)) return 0;
+    if (/^={2,}\s*$/.test(nextLine.trim())) return 1;
+    if (/^-{2,}\s*$/.test(nextLine.trim())) return 2;
+    return 0;
+}
+
 function readFencedCodeBlock(lines, index, containerIndent = 0, openingLine = removeIndent(lines[index], containerIndent)) {
     const fence = getFenceMatch(openingLine);
     if (!fence) return null;
@@ -602,6 +613,22 @@ function renderCodeBlock(block) {
     const safeLanguage = escapeHtmlAttribute(language.replace(/^\{?\.?([a-zA-Z0-9_-]+).*$/, "$1"));
     const langClass = safeLanguage ? ` class="language-${safeLanguage}"` : "";
     return `<pre><code${langClass}>${escapeHtmlLiteral(block.code)}</code></pre>`;
+}
+
+function renderParagraphLines(lines, context) {
+    const parts = [];
+    let current = [];
+    for (const line of lines) {
+        if (line.endsWith("  ") || line.endsWith("\\")) {
+            current.push(line.replace(/(\\|\s{2})$/, ""));
+            parts.push(current.join(" "));
+            current = [];
+        } else {
+            current.push(line.trim());
+        }
+    }
+    if (current.length) parts.push(current.join(" "));
+    return parts.map(part => parseInline(part, context)).join("<br>\n");
 }
 
 function normalizeCodeSpan(code) {
@@ -842,17 +869,23 @@ function parseInline(text, context = {}, restoreParentSource = text => text) {
  * @returns {string} HTML string
  */
 function parseMarkdownToHTML(markdown, options = {}) {
+    return renderMarkdown(markdown, options);
+}
+
+// Nested blocks share document references, footnote numbering, and heading IDs.
+// Only the document entry point strips frontmatter and appends the footnotes.
+function renderMarkdown(markdown, options, parentState = null) {
     if (typeof markdown !== "string") {
         throw new TypeError("markdown must be a string");
     }
     if (!markdown || !markdown.trim()) return "";
 
     // 1. Strip YAML frontmatter at top of document
-    markdown = markdown.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, "");
+    if (!parentState) markdown = markdown.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, "");
 
     const lines = markdown.split(/\r?\n/);
     const output = [];
-    const slugCounts = Object.create(null);
+    const slugCounts = parentState?.slugCounts || Object.create(null);
     const slugPrefix = options.headingIdPrefix || options.slugPrefix || "";
     const tableContainerClass = options.tableContainerClass !== undefined ? options.tableContainerClass : "table-container";
     const noteClass = options.noteClass !== undefined ? options.noteClass : "note";
@@ -862,13 +895,14 @@ function parseMarkdownToHTML(markdown, options = {}) {
         : options;
     let hasToc = false;
 
-    const context = {
+    const context = parentState?.context || {
         references: Object.create(null),
         footnotes: Object.create(null),
         footnoteOrder: [],
         footnoteReferenceCounts: Object.create(null),
         options,
     };
+    const nestedState = { context, slugCounts };
 
     // 2. First pass: Collect reference link definitions and footnote definitions
     const cleanedLines = [];
@@ -905,8 +939,6 @@ function parseMarkdownToHTML(markdown, options = {}) {
             r--;
             continue;
         }
-
-        if (isListBlockBoundary(l)) definitionListStack.length = 0;
 
         const refMatch = l.match(/^\s{0,3}\[([^\]]+)\]:\s*<?([^\s>]+)>?(?:\s+(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|\(((?:\\.|[^)\\])*)\)))?\s*$/);
         const fnMatch = l.match(/^\s{0,3}\[\^([^\]]+)\]:\s*(.*)$/);
@@ -951,6 +983,22 @@ function parseMarkdownToHTML(markdown, options = {}) {
             continue;
         }
 
+        // Fenced Code Blocks (```lang or ~~~lang)
+        const fencedBlock = readFencedCodeBlock(cleanedLines, i);
+        if (fencedBlock) {
+            output.push(renderCodeBlock(fencedBlock));
+            i = fencedBlock.end;
+            continue;
+        }
+
+        // Indented Code Blocks (4 spaces or 1 tab)
+        const indentedBlock = !getListItemMatch(line) ? readIndentedCodeBlock(cleanedLines, i) : null;
+        if (indentedBlock) {
+            output.push(renderCodeBlock(indentedBlock));
+            i = indentedBlock.end;
+            continue;
+        }
+
         // HTML Comments <!-- ... -->
         if (line.trim().startsWith("<!--") && !/^<!--\s*toc\s*-->$/i.test(line.trim())) {
             while (i < cleanedLines.length && !cleanedLines[i].includes("-->")) {
@@ -971,22 +1019,6 @@ function parseMarkdownToHTML(markdown, options = {}) {
             continue;
         }
 
-        // Fenced Code Blocks (```lang or ~~~lang)
-        const fencedBlock = readFencedCodeBlock(cleanedLines, i);
-        if (fencedBlock) {
-            output.push(renderCodeBlock(fencedBlock));
-            i = fencedBlock.end;
-            continue;
-        }
-
-        // Indented Code Blocks (4 spaces or 1 tab)
-        const indentedBlock = !getListItemMatch(line) ? readIndentedCodeBlock(cleanedLines, i) : null;
-        if (indentedBlock) {
-            output.push(renderCodeBlock(indentedBlock));
-            i = indentedBlock.end;
-            continue;
-        }
-
         // Display Math: $$ ... $$ or \[ ... \]
         if (line.trim() === "$$" || line.trim() === "\\[") {
             const closing = line.trim() === "$$" ? "$$" : "\\]";
@@ -1002,23 +1034,14 @@ function parseMarkdownToHTML(markdown, options = {}) {
         }
 
         // Setext Headings (Level 1: ===, Level 2: ---)
-        if (i + 1 < cleanedLines.length && line.trim() && !line.match(/^\s{0,3}(?:[-*+]|\d+[.)]|>|\|)/)) {
-            const nextLine = cleanedLines[i + 1].trim();
-            if (/^={2,}\s*$/.test(nextLine)) {
-                const rawHeader = line.trim();
-                const content = parseInline(rawHeader, context);
-                const slug = getUniqueSlug(rawHeader, slugCounts, slugPrefix);
-                output.push(`<h1 id="${slug}"${headingClass}>${content}</h1>`);
-                i += 2;
-                continue;
-            } else if (/^-{2,}\s*$/.test(nextLine)) {
-                const rawHeader = line.trim();
-                const content = parseInline(rawHeader, context);
-                const slug = getUniqueSlug(rawHeader, slugCounts, slugPrefix);
-                output.push(`<h2 id="${slug}"${headingClass}>${content}</h2>`);
-                i += 2;
-                continue;
-            }
+        const setextLevel = getSetextHeadingLevel(line, cleanedLines[i + 1]);
+        if (setextLevel) {
+            const rawHeader = line.trim();
+            const content = parseInline(rawHeader, context);
+            const slug = getUniqueSlug(rawHeader, slugCounts, slugPrefix);
+            output.push(`<h${setextLevel} id="${slug}"${headingClass}>${content}</h${setextLevel}>`);
+            i += 2;
+            continue;
         }
 
         // Horizontal Rules (---, ***, ___ with optional spaces)
@@ -1066,14 +1089,14 @@ function parseMarkdownToHTML(markdown, options = {}) {
                 const inlineTitle = alertMatch[2].trim();
                 const body = rawBlock.slice(firstLine.length).trim();
                 const titleHeader = inlineTitle ? `<strong>${type}: ${escapeHtml(inlineTitle)}</strong>` : `<strong>${type}</strong>`;
-                const noteContent = parseMarkdownToHTML(body, nestedOptions);
+                const noteContent = renderMarkdown(body, nestedOptions, nestedState);
                 output.push(`<div${classAttr}>${titleHeader}\n${noteContent}</div>`);
             } else {
                 if (!rawBlock.includes("\n\n") && !rawBlock.startsWith("- ") && !rawBlock.startsWith("* ")) {
                     const noteContent = parseInline(rawBlock, context);
                     output.push(`<div${classAttr}>${noteContent}</div>`);
                 } else {
-                    const noteContent = parseMarkdownToHTML(rawBlock, nestedOptions);
+                    const noteContent = renderMarkdown(rawBlock, nestedOptions, nestedState);
                     output.push(`<div${classAttr}>\n${noteContent}\n</div>`);
                 }
             }
@@ -1153,25 +1176,76 @@ function parseMarkdownToHTML(markdown, options = {}) {
 
         // Lists
         if (getListItemMatch(line)) {
-            let listHtml = "";
+            const listParts = [];
             const stack = [];
+            let paragraphBreak = false;
+
+            const currentItem = () => stack[stack.length - 1].items.at(-1);
+            const addParagraphLine = (item, text, separated = false) => {
+                let paragraph = item.blocks.at(-1);
+                if (separated || !paragraph?.lines) {
+                    paragraph = { lines: [] };
+                    item.blocks.push(paragraph);
+                }
+                paragraph.lines.push(text);
+            };
+            const renderList = list => {
+                const startAttr = list.type === "ol" && list.start !== 1 ? ` start="${list.start}"` : "";
+                const items = list.items.map(item => {
+                    // Multiple prose blocks need real paragraphs. Blank lines between
+                    // items, or around a lone code block, do not create empty paragraphs.
+                    const paragraphs = item.blocks.filter(block => block.lines).length > 1 || item.blocks.some(block => block.source);
+                    const body = item.blocks.map((block, index) => {
+                        const prefix = index === 0 ? item.prefix : "";
+                        if (block.source) return prefix + renderMarkdown(block.source, nestedOptions, nestedState);
+                        if (!block.lines) return prefix + (block.list ? renderList(block.list) : block.html);
+                        const html = prefix + renderParagraphLines(block.lines, context);
+                        return paragraphs ? `<p>${html}</p>` : (index ? " " : "") + html;
+                    }).join("");
+                    return `<li>${body || item.prefix}</li>`;
+                }).join("");
+                return `<${list.type}${startAttr}>${items}</${list.type}>`;
+            };
+            const closeList = () => {
+                const list = stack.pop();
+                if (stack.length) currentItem().blocks.push({ list });
+                else listParts.push(list);
+            };
 
             while (i < cleanedLines.length) {
                 const currentLine = cleanedLines[i];
                 let itemMatch = getListItemMatch(currentLine);
+                const indent = getIndentWidth(currentLine);
+                let owner = stack.length - 1;
+                while (owner >= 0 && stack[owner].contentIndent > indent) owner--;
 
-                if (!itemMatch && currentLine.trim() && stack.length) {
-                    const indent = getIndentWidth(currentLine);
-                    let owner = stack.length - 1;
-                    while (owner >= 0 && stack[owner].contentIndent > indent) owner--;
-                    const block = owner >= 0 ? readFencedCodeBlock(cleanedLines, i, stack[owner].contentIndent) || readIndentedCodeBlock(cleanedLines, i, stack[owner].contentIndent) : null;
+                if (currentLine.trim() && owner >= 0) {
+                    const containerIndent = stack[owner].contentIndent;
+                    const block = (!itemMatch && readFencedCodeBlock(cleanedLines, i, containerIndent)) ||
+                        ((!itemMatch || paragraphBreak) && readIndentedCodeBlock(cleanedLines, i, containerIndent));
                     if (block) {
-                        while (stack.length - 1 > owner) {
-                            const popped = stack.pop();
-                            listHtml += `</li></${popped.type}>`;
-                        }
-                        listHtml += renderCodeBlock(block);
+                        while (stack.length - 1 > owner) closeList();
+                        currentItem().blocks.push({ html: renderCodeBlock(block) });
                         i = block.end;
+                        paragraphBreak = false;
+                        continue;
+                    }
+
+                    const content = removeIndent(currentLine, containerIndent);
+                    const nextLine = cleanedLines[i + 1];
+                    const ownsNextLine = nextLine !== undefined && getIndentWidth(nextLine) >= containerIndent;
+                    if (!itemMatch && (isListBlockBoundary(content) || getHtmlBlockMatch(content) ||
+                        (ownsNextLine && (startsTableAt(i) || getSetextHeadingLevel(content, removeIndent(nextLine, containerIndent)))))) {
+                        while (stack.length - 1 > owner) closeList();
+                        const source = [];
+                        // Hand complete owned blocks to the normal renderer. The
+                        // indentation boundary keeps siblings and parent prose out.
+                        while (i < cleanedLines.length && (!cleanedLines[i].trim() || getIndentWidth(cleanedLines[i]) >= containerIndent)) {
+                            source.push(removeIndent(cleanedLines[i], containerIndent));
+                            i++;
+                        }
+                        currentItem().blocks.push({ source: source.join("\n") });
+                        paragraphBreak = false;
                         continue;
                     }
                 }
@@ -1184,32 +1258,25 @@ function parseMarkdownToHTML(markdown, options = {}) {
                         const { indent, contentIndent, start, type, prefix, text } = itemMatch;
                         const child = getListItemMatch(text, contentIndent);
                         block = child ? null : readFencedCodeBlock(cleanedLines, i, contentIndent, text);
-                        const renderedText = prefix + (child ? "" : block ? renderCodeBlock(block) : parseInline(text, context));
 
-                        while (stack.length && stack[stack.length - 1].indent > indent) {
-                            const popped = stack.pop();
-                            listHtml += `</li></${popped.type}>`;
-                        }
+                        while (stack.length && stack[stack.length - 1].indent > indent) closeList();
 
                         const top = stack[stack.length - 1];
-                        if (top && top.indent === indent) {
-                            listHtml += "</li>";
-                            if (top.type !== type) {
-                                listHtml += `</${top.type}>`;
-                                stack.pop();
-                            }
-                        }
+                        if (top && top.indent === indent && top.type !== type) closeList();
 
                         if (!stack.length || stack[stack.length - 1].indent < indent) {
-                            const startAttr = type === "ol" && start !== 1 ? ` start="${start}"` : "";
-                            listHtml += `<${type}${startAttr}>`;
-                            stack.push({ type, indent, contentIndent });
+                            stack.push({ type, indent, contentIndent, start, items: [] });
                         }
-                        stack[stack.length - 1].contentIndent = contentIndent;
-                        listHtml += `<li>${renderedText}`;
+                        const list = stack[stack.length - 1];
+                        list.contentIndent = contentIndent;
+                        const item = { prefix, blocks: [] };
+                        list.items.push(item);
+                        if (block) item.blocks.push({ html: renderCodeBlock(block) });
+                        else if (!child && text) addParagraphLine(item, text);
                         itemMatch = child;
                     }
                     i = block ? block.end : i + 1;
+                    paragraphBreak = false;
                 } else if (!currentLine.trim()) {
                     let peek = i + 1;
                     while (peek < cleanedLines.length && !cleanedLines[peek].trim()) {
@@ -1218,31 +1285,27 @@ function parseMarkdownToHTML(markdown, options = {}) {
                     const peekIndent = peek < cleanedLines.length ? getIndentWidth(cleanedLines[peek]) : -1;
                     if (peek < cleanedLines.length && (getListItemMatch(cleanedLines[peek]) || stack.some(item => peekIndent >= item.contentIndent))) {
                         i = peek;
+                        paragraphBreak = true;
                         continue;
                     }
                     break;
                 } else {
-                    const leadingSpaces = getIndentWidth(currentLine);
-                    if (stack.length > 0 && leadingSpaces >= 2) {
-                        listHtml += ` ${parseInline(currentLine.trim(), context)}`;
-                        i++;
-                    } else {
-                        break;
-                    }
+                    if (owner < 0) break;
+                    while (stack.length - 1 > owner) closeList();
+                    addParagraphLine(currentItem(), removeIndent(currentLine, stack[owner].contentIndent), paragraphBreak);
+                    paragraphBreak = false;
+                    i++;
                 }
             }
 
-            while (stack.length > 0) {
-                const popped = stack.pop();
-                listHtml += `</li></${popped.type}>`;
-            }
+            while (stack.length) closeList();
 
-            output.push(listHtml);
+            output.push(listParts.map(renderList).join(""));
             continue;
         }
 
         // Raw HTML Blocks
-        const htmlBlockMatch = line.match(/^\s{0,3}<(details|summary|section|article|figure|figcaption|blockquote|table|thead|tbody|tfoot|tr|th|td|ul|ol|li|dl|dt|dd|audio|video|picture|div|p|a)\b[^>]*>/i);
+        const htmlBlockMatch = getHtmlBlockMatch(line);
         if (htmlBlockMatch) {
             const blockTag = htmlBlockMatch[1].toLowerCase();
             const closingTagPattern = new RegExp(`</${blockTag}>`, "i");
@@ -1266,7 +1329,7 @@ function parseMarkdownToHTML(markdown, options = {}) {
                 if (detailsMatch) {
                     const opening = sanitizeHtmlFragment(detailsMatch[1], options);
                     const summary = sanitizeHtmlFragment(detailsMatch[2], options);
-                    const body = parseMarkdownToHTML(detailsMatch[3].trim(), nestedOptions);
+                    const body = renderMarkdown(detailsMatch[3].trim(), nestedOptions, nestedState);
                     output.push(`${opening}\n${summary}\n${body}\n</details>`);
                     continue;
                 }
@@ -1288,7 +1351,7 @@ function parseMarkdownToHTML(markdown, options = {}) {
             !getListItemMatch(cleanedLines[i]) &&
             !cleanedLines[i].trim().startsWith("<!--") &&
             !/^\s*(?:\[(?:TOC|toc|\[toc\]|_TOC_|\[_TOC_\])\]|<!--\s*toc\s*-->)\s*$/i.test(cleanedLines[i].trim()) &&
-            !cleanedLines[i].match(/^\s{0,3}<(details|summary|section|article|figure|figcaption|blockquote|table|thead|tbody|tfoot|tr|th|td|ul|ol|li|dl|dt|dd|audio|video|picture|div|p|a)\b[^>]*>/i) &&
+            !getHtmlBlockMatch(cleanedLines[i]) &&
             !(getIndentWidth(cleanedLines[i]) >= 4 && paragraphLines.length === 0)
             ) {
             if (i + 1 < cleanedLines.length && /^(={2,}|-{2,})\s*$/.test(cleanedLines[i + 1].trim())) {
@@ -1302,28 +1365,12 @@ function parseMarkdownToHTML(markdown, options = {}) {
         }
 
         if (paragraphLines.length > 0) {
-            const formattedParas = [];
-            let currentP = [];
-            for (let p = 0; p < paragraphLines.length; p++) {
-                const pLine = paragraphLines[p];
-                if (pLine.endsWith("  ") || pLine.endsWith("\\")) {
-                    currentP.push(pLine.replace(/(\\|\s{2})$/, ""));
-                    formattedParas.push(currentP.join(" "));
-                    currentP = [];
-                } else {
-                    currentP.push(pLine.trim());
-                }
-            }
-            if (currentP.length > 0) {
-                formattedParas.push(currentP.join(" "));
-            }
-            const pContent = formattedParas.map(p => parseInline(p, context)).join("<br>\n");
-            output.push(`<p>${pContent}</p>`);
+            output.push(`<p>${renderParagraphLines(paragraphLines, context)}</p>`);
         }
     }
 
     // Append Footnotes if any were used
-    if (context.footnoteOrder.length > 0) {
+    if (!parentState && context.footnoteOrder.length > 0) {
         let fnHtml = `<section class="footnotes">\n<hr>\n<ol>\n`;
         context.footnoteOrder.forEach((fnId) => {
             const rawContent = context.footnotes[fnId] || "";

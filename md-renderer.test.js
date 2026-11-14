@@ -153,9 +153,9 @@ describe("literal code and definition boundaries", () => {
         );
     });
 
-    test("definition collection follows code boundaries after a list interruption", () => {
-        const markdown = "- Item\n  # Heading\n  ```text\n[key]: /path\n[^note]: literal note\nkeep\n  ```";
-        expect(parseMarkdownToHTML(markdown)).toBe("<ul><li>Item</li></ul>\n<h1 id=\"heading\">Heading</h1>\n<pre><code class=\"language-text\">[key]: /path\n[^note]: literal note\nkeep</code></pre>");
+    test("definition collection preserves code after a heading within a list", () => {
+        const markdown = "- Item\n  # Heading\n  ```text\n  [key]: /path\n  [^note]: literal note\n  keep\n  ```\n\n[key]";
+        expect(parseMarkdownToHTML(markdown)).toBe("<ul><li><p>Item</p><h1 id=\"heading\">Heading</h1>\n<pre><code class=\"language-text\">[key]: /path\n[^note]: literal note\nkeep</code></pre></li></ul>\n<p>[key]</p>");
     });
 });
 
