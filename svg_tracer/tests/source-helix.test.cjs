@@ -1,6 +1,6 @@
-/* Dependency-free integration regression for the user's reported helical
- * staircase. Run: node tests/source-helix.test.cjs [path/to/tracer.js]
- * Source permission and working-raster provenance: SOURCE_IMAGE.md.
+/* Dependency-free integration regression for helical staircases.
+ * Run: node tests/source-helix.test.cjs [path/to/tracer.js]
+ * Source permission and working-raster provenance: ../README.md (Development and verification).
  *
  * Source controls were selected before examining a candidate: one dark center
  * per 10x10 native-source cell, with original gray <=70 and working gray <=110;

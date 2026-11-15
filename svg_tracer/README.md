@@ -154,7 +154,11 @@ bun tests/test.cjs
 The fixture runner also works with Node. It leaves the source tree unchanged by default; set `SVG_TRACER_REPORT` to an output filename when a JSON record is wanted. It uses bundled RGBA fixtures and checks paint counts, unchanged input bytes, finite SVG output, numerical topology validation, and independently closed and connected boundary rings. Cases cover primitives, overlapping objects, thin outlines, small accents, transparency, concave polygons, rounded shapes, organic curves, holes, narrow bridges, JPEG noise, remote-paint antialias decoding, large palettes, four-way contacts, tiny pixels, and seeded pixel-art fields. The original [edge_artifacts fixture](tests/fixtures/edge_artifacts.png) adds opaque RGB fringes and a short false-color strip to clean geometric artwork; it checks the recovered circle's center and radius and the diagonal polygon's straight sides and vertices. Separate transparent outline and isolated accent fixtures protect real thin paints. Regenerate these three PNG/RGBA pairs with
 `bun tests/artwork.js`. No copyrighted reference artwork is used in the tests. Fixture checks establish behavior on those inputs, not universal reconstruction accuracy.
 
-`tests/fixtures/source.png` is included with permission. A frozen 1024-pixel high-quality working raster makes the default-size Auto regression reproducible without browser dependencies. The original image, derivative provenance, source-detail controls, and native-resolution limitation are documented in [tests/SOURCE_IMAGE.md](tests/SOURCE_IMAGE.md). Run the source and genuine-complexity regressions from this directory:
+The 1254-by-1254 [source image](tests/fixtures/source.png) and its derivatives are included with permission for permanent regression coverage. The original is noninterlaced 8-bit RGB without an embedded color profile, with file SHA-256 `125272e0439c5f050ecc7b0933ed369685f5533617bd33986f9410614331b1f1` and decoded RGBA SHA-256 `1b2c4363278f19ee260f1560d4f4822d5541359fb252e475798a4cee62884de6`. Independent Pillow and Sharp decoders produced identical native bytes. The bundled PNG decoder verifies the fixture without external dependencies.
+
+The frozen [1024-by-1024 working raster](tests/fixtures/source-1024-skia.rgba.gz) stores gzip-compressed RGBA with uncompressed SHA-256 `28ee8010e224f06b94c54fefb2c2fb5ccf80d9da15714e33ca00882579890fb8`. It was generated with `@napi-rs/canvas` 0.1.100 using `loadImage(originalPNG)`, `createCanvas(1024, 1024)`, `imageSmoothingEnabled = true`, `imageSmoothingQuality = "high"`, `drawImage(image, 0, 0, 1024, 1024)`, and `getImageData`. These match the adapter's resampling calls, but the frozen Skia pixels do not establish Chromium byte identity. The regression runs without canvas, Sharp, or a browser and retains 1254-by-1254 SVG export dimensions.
+
+Run the source and genuine-complexity regressions from this directory. `source-image.test.cjs` also accepts optional positional paths for a candidate core, original PNG, and frozen RGBA gzip; normal runs leave these unset:
 
 ```sh
 node tests/source-image.test.cjs
@@ -172,13 +176,46 @@ node tests/validation-search.test.cjs
 node tests/worker-factory.test.cjs
 ```
 
+Focused reconstruction and acceptance controls also run without Bun or a browser:
+
+```sh
+node tests/junction-adversarial-angles.test.cjs
+node tests/junction-adversarial-cuts.test.cjs
+node tests/high-resolution-junction-straight.test.cjs
+node tests/straight-support-holdouts.test.cjs
+node tests/straight-support-smooth-bridges.test.cjs
+node tests/straight-span-extension.test.cjs
+node tests/source-profile-holdouts.test.cjs
+node tests/short-junction-support.test.cjs
+node tests/shared-straight-fitting.test.cjs
+node tests/short-curved-shade.test.cjs
+node tests/shallow-junction-turns.test.cjs
+node tests/bounded-junction-node.test.cjs
+node tests/local-junction-terminal.test.cjs
+node tests/transported-junction-splice.test.cjs
+node tests/terminal-source-window.test.cjs
+node tests/joint-fit-batch.test.cjs
+node tests/incremental-intersections.test.cjs
+node tests/incremental-ownership.test.cjs
+node tests/cleanup-recipient-connectivity.test.cjs
+node tests/cleanup-mixture-ownership.test.cjs
+node tests/sharp-geometric-metrics.test.cjs
+node tests/sharp-raster-manifest.test.cjs
+```
+
+These cover circular-angle seams, real curved shade cuts, straight and curved authored panels, shallow corners versus smooth turns, shared-node movement and immutability, exact local split boundaries, nearby remote contour returns, topology-rejected alternatives, cleanup ownership, and nonvacuous acceptance measurements. Incremental validation is compared with complete rebuilds through accepted commits, rejected alternatives, changed flattening precision, shared endpoints, holes, omitted and transparent faces, and nearly collapsed signed areas. Remaining acceptance work is in [TODO.md](TODO.md). [tests/reconstruction-continuation-results.json](tests/reconstruction-continuation-results.json) records revision-specific measurements and execution limits; its hashes identify the measured code, and the older `tests/reconstruction-results.json` covers an earlier revision.
+
 New curve regressions can also be run with Bun:
 
 ```sh
 bun test tests/cubic-loops.test.js tests/span-crossings.test.js
 ```
 
-The source regression uses frozen 1024 working pixels while retaining 1254-pixel SVG output dimensions. The explicit two-color regression requires zero exact and whole-chain sample fallbacks across the complete image, and independently checks 93 ink points, 40 enclosed-paper points, and 15 distinct enclosed faces around the reported helix. The Auto regression adds two previously lost ink points and two previously opened white holes to its original controls. Recovery remains limited by surviving source evidence; one documented Auto ink point is still unresolved. See [tests/SOURCE_IMAGE.md](tests/SOURCE_IMAGE.md) for the fixture provenance and source-regression limits.
+The Auto source regression covers the fan-and-bulb motif near original coordinates x3-98, y958-1087. It protects 20 dark controls and three enclosed white holes using both original and working pixels, checks label ownership, and independently ray-casts the fitted geometry. For thin dark features, nearby ownership must come from the same source component within 0.25 pixels plus the 0.0125-pixel flattening allowance; enclosed white centers must retain their own faces. Conservative mixture recovery runs before area cleanup so supported small antialias fragments are consolidated before merging. The dark point at working (21,807), original (26,988), remains unresolved: its one-pixel gray component lacks a dark endpoint in the three-pixel support neighborhood. The test does not require that loss to persist. White centers at working (25,19), (99,78), and (15,87) must remain separately enclosed.
+
+The explicit two-color source regression covers the helix near original x0-125, y690-865 with noise 10, tolerance 1.25, minimum area 6, detail protection and smooth junctions enabled, and background removal disabled. It independently checks 93 ink points, 40 enclosed-paper points, and 15 distinct enclosed faces, rejects long orthogonal staircase runs on the helix, and requires zero exact and whole-chain sample fallbacks across the complete image. Five other source-white probes already join the background and are not required to stay lost. These finite ownership and geometry checks do not prove universal reconstruction accuracy.
+
+The independent `auto-region-limit.test.cjs` source contains 2,704 black squares with intentional one-pixel gray outlines, plus exact and noisy gray accents, totaling 5,411 genuine regions. It must preserve the outlines and accents rather than erase them to meet a capacity limit. The 20,000-region capacity and Auto recovery trigger above 5,000 decoded regions are separate limits; neither promises a fixed runtime or memory budget for native-size artwork.
 
 The source benchmark uses only Node built-ins and the bundled fixture decoder. Run each measurement in a fresh process while other tracing jobs are idle. Peak RSS is process memory, not a browser memory budget.
 
@@ -193,17 +230,37 @@ Run the focused contour and similar-paint regressions from the repository root:
 
 ```sh
 bun test svg_tracer/tests/capsule-contours.test.js svg_tracer/tests/paint-quality.test.js
+bun test svg_tracer/tests/polygon-contours.test.js svg_tracer/tests/polygon-guides.test.js
+bun test svg_tracer/tests/shaded-polygons.test.js
+bun test svg_tracer/tests/thin-shade-recovery.test.js svg_tracer/tests/thin-shade-holdouts.test.js
 ```
 
 The paint tests preserve known colors and separate regions with and without noise cleanup or detail protection, including antialiased boundaries, fringe interference, excessive requested counts, and 64 paints in one coarse bucket. Auto noise controls check that finer explicit sampling does not promote noise by default.
+
+The [thin-shade polygon controls](tests/SHADE_INTERFACES.md) independently measure known paint widths, hole-side bow, contour distance, and shared junction placement. Run `bun svg_tracer/tests/shaded-polygons-study.js` for the bounded 108-case summary. The regression matrix checks the exact palette, connected shade band, common endpoints, and all sampled widths with and without a separate swatch. Independent oblique rectangles vary hues, paint roles, rotations, placement, and noise settings; negative controls preserve true gaps, an additional small paint, collinear palettes, and partial-alpha behavior. These checks distinguish a straighter two-paint hole from preservation of an authored third paint. They do not replace the full-image Chromium high-resolution Auto acceptance check.
 
 Run the browser regressions from the repository root with Bun and Playwright installed. Keep the actual shared `one.css` and `one.js` beside the `svg_tracer` directory: the UI checks exercise their visibility, feedback, and mobile drawer behavior directly.
 
 ```sh
 bun test svg_tracer/tests/browser.test.js svg_tracer/tests/quality.browser.test.js svg_tracer/tests/outlined.browser.test.js
+bun test svg_tracer/tests/sharp-geometric.browser.test.js
 ```
 
 `tests/fixtures/parrot.jpg` is included with permission. Its browser checks protect source-supported paint assignment at noise 10 and 20.
+
+The supplied `tests/fixtures/sharp_geometric_test.png` is retained with permission for permanent regression coverage. Its browser test resizes the complete image with the adapter's high-quality canvas settings, since cropping away the blank background changes Auto palette discovery. At 1024 working pixels, the hexagonal hole must have exactly six straight sides. At 2000 pixels with two paints and default tolerance, six long straight sides remain required while short corner segments are allowed. The 2000 Auto gate independently samples the source pixels along all six side interiors and requires nearly complete straight coverage, allowing collinear segments to meet at paint junctions. Auto must find exactly two intended paints, white and blue, at both working sizes; the separate authored shade suites establish genuine additional paint and width preservation. Default-size Auto, large Auto, and large two-paint controls all require a curved D with tangent jumps below 0.08 radians on its sampled rounded right side, including joins between graph chains. Fitted curves must cover the raw exterior evidence in that window; one continuous primitive may legitimately cover it without an internal join. Every fitted chain, closed face ring, and shared endpoint is checked for continuity.
+
+Independent sharp and rounded hexagons vary size, rotation, subpixel placement, and binary versus 4x4 coverage. They measure side bow, source-vertex distance, boundary error, and tangent discontinuities. The tighter two-paint control separately protects the enclosed hole and curved exterior. The supplied-image checks use Chromium resizing, not the CLI's Sharp decoder. The analytic split-D controls also check immediate tangents across both exterior graph endpoints at eight rotations and fractional placements, preserve the third paint interface, and retain genuine sharp junction controls. These finite controls do not establish smooth recovery for every shape or orientation; remaining acceptance requirements are recorded in [TODO.md](TODO.md).
+
+To freeze that exact browser input, run `node tests/capture-sharp-raster.mjs [output-directory]` with Playwright and Chromium available. It writes lossless 1024- and 2000-pixel PNGs and a versioned manifest containing the original dimensions, source/PNG/decoded RGBA hashes, browser version and user agent, platform, and resize settings. The default destination is `.quality-work/sharp-chromium`. `CHROMIUM_EXECUTABLE_PATH` can select an installed Chromium executable for this command and every maintained browser suite. They share the launcher in `tests/helpers/browser.cjs`.
+
+Replay an existing capture with Node alone:
+
+```sh
+node tests/verify-sharp-raster.cjs .quality-work/sharp-chromium
+```
+
+Replay verifies both complete working rasters against the manifest before tracing, uses the same geometry assertions as the browser suite, prints all per-configuration gates, and exits unsuccessfully if any gate fails. It requires a current capture manifest; recorded provenance and checksums detect mismatches but cannot authenticate a fabricated capture. The full white background is preserved. Substituting Skia, Sharp, a crop, or another resize filter does not establish Chromium acceptance. Measurement and integrity-reader edge cases run without a browser in `tests/sharp-geometric-metrics.test.cjs` and `tests/sharp-raster-manifest.test.cjs`.
 
 The Chromium checks open the tool directly from `file://` and exercise real worker tracing, both examples, downloads, original export dimensions, matching preview sizes, stale-result invalidation, invalid imports, cancellation, blocked workers, and the image-decoding fallback. Layout checks include expanded output panels, long filenames, 320-1440 pixel viewports, automatic light and dark modes, and keyboard operation of the mobile drawer. They also check for page errors and external network requests. Other browser engines are not covered by this suite.
 
@@ -212,6 +269,16 @@ The quality checks rasterize exported SVG in Chromium and compare mean absolute 
 Curve-node reduction already runs automatically inside each smooth fitting span: the coalescing loop in `fitSmoothSpan` repeatedly tries replacing adjacent fitted segments with one cubic while preserving the outside tangents and staying within the geometric tolerance. It has no separate UI switch and does not compare rendered before-and-after image quality. Detected corners, straight supports, shared chain endpoints, and independently fitted spans limit which joins it can remove.
 
 The sampler check measures both full-image error and outline paint coverage across 90 normals on the red shape's straight sides and bottom, solving the white/red/dark RGB mixture before summing coverage. It enforces mean outline-width error below 0.13 working pixels and full-image RGBA error below 0.57. Additional normal profiles cover the visible circle, all four rounded rectangle corners, the ellipse's underside, and the red top edge. These compare each outline's width and center with the source pixels, preserving the generator's different stroke widths. Rendering the SVG at eight times the source dimensions and area-averaging before integration reduces screen-space antialias seams so they do not dominate geometric width measurements. Native-resolution errors are checked separately around occlusion junctions. A straight top edge must also retain its source centerline without bowing; matching widths alone would miss both boundaries drifting together. These are sampled checks, not proof that every curve or junction is exact, and native renderer seams remain possible.
+
+The [D logo sheet](tests/fixtures/d-logo-sheet.png) is included with permission for permanent regression coverage. The unchanged 2508-by-2508 source has SHA-256 `e05500b97ede4b7a062ae506b0c1494c5af42d59a95c35d25feb1cbf7f3c9e25`.
+
+The lossless [1400-pixel working raster](tests/fixtures/d-logo-sheet-sharp-1400.png), SHA-256 `31c15c573707e8da472d76cc7f0f19e8f6f204795352bd4a8b3a234ebaef31aa`, freezes the complete CLI input after decoding with Sharp 0.35.5, applying `resize(1400, 1400, { fit: 'inside', withoutEnlargement: true })`, converting to sRGB, and adding an alpha channel. Freezing these pixels lets the dependency-free regression run without Sharp, Podman, or a browser. Other decoders and resize filters require separate checks.
+
+`bun tests/gradient-edge-seeds.test.cjs` traces the complete working raster with Auto and 32 paints, background removal, tolerance 0.5, minimum area 1, and noise 5. Every emitted ring, including internal paint interfaces, the exterior, and enclosed counters, must be free of monotone alternating axis-aligned staircase runs. A run contains at least three nearly axis-aligned legs advancing monotonically in both coordinates, with an axis allowance of 0.02 working pixels. Ordinary corners, coordinate reversals, and curved segments interrupt a run; closing seams are included. `bun tests/staircase-metrics.test.cjs` checks measurement sensitivity, real corners, rectangles, reflections, and closing seams.
+
+Original full-size source pixels supply 5,168 interior probes across all 64 logos and 57 bright-white counter centroids. These protect against passing the staircase gate by deleting logos or filling their counters. The narrow leaf contact in row 3, column 1 joins its white counter to the exterior under the working coverage interpretation; the other 56 counters must remain separately enclosed. The probes do not independently establish every inferred internal gradient region. `bun tests/collinear-seeds.test.cjs` protects exact thin paints that another RGB mixture can also explain; authored thin shades, seedless marks, noisy accents, and antialias decoys separately protect real small paints.
+
+The teal rocket's lower-right diagonal has a separate check that bounds unit axis-aligned steps and requires fitted edge coverage near the working source contour. The whole sheet must retain zero exact and whole-chain sample fallbacks and pass numerical topology validation. These finite checks cover this raster and these options; they do not establish exact reconstruction of an unknown original vector or every possible noisy image.
 
 Fixed PNG fixtures also exercise rasterizer-dependent staircase failures: `tests/fixtures/firefox-sampler.png` contains native Firefox 155.0 pixels from Linux x86_64, with sampler shapes translated by (0.7, 0.7) working pixels after painting the white background; `tests/fixtures/chromium-sampler.png` uses Chromium with translation (0.8, 0). The Firefox case checks underdetermined junction fits, and the Chromium case checks close-approach validation precision. `tests/frozen-samplers.test.cjs` decodes these opaque captured pixels with the bundled PNG reader and runs their topology checks without requiring a browser. Both trace with default options and require curved exported outline subpaths without an exact-pixel fallback or long staircase runs. Keep these captured pixels rather than regenerating them in the current test browser: canvas antialiasing varies across engines and platforms. The fixtures cover specific browser rasterizations. Browser tests separately compare SVG rendering.
 

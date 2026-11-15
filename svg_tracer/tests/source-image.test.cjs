@@ -1,9 +1,9 @@
 /* Copyright 2026 Joschua Gandert - SPDX-License-Identifier: Apache-2.0 */
 /* Slow, dependency-free source-image integration regression.
  * Run: node tests/source-image.test.cjs [core.js] [source.png] [working.rgba.gz]
- * The default fixture is tests/fixtures/source.png. The user supplied this
- * original artwork and explicitly permitted it and its derivatives as tests;
- * see SOURCE_IMAGE.md for provenance and the reproduction limitations.
+ * The default fixture is tests/fixtures/source.png. The source and its derivatives
+ * are included with permission for permanent regression coverage.
+ * See ../README.md (Development and verification) for provenance and limits.
  */
 'use strict';
 const assert = require('node:assert/strict');
