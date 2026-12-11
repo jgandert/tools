@@ -1,244 +1,285 @@
-// Read-only feasibility probe for delivered-layout shared-frontage exchanges.
-// Usage: bun bench/shared_frontage_probe.js [seed...]
+// Read-only depth-three root-wall exchanges, followed by native child solves.
+// Usage: bun bench/shared_frontage_probe.js [--dsl file] [seed...]
 import { readFileSync } from "fs";
+import { fileURLToPath } from "url";
 import { parseDSL } from "../parser.js";
 import { optimizeGrid, _internals as I } from "../grid_optimizer.js";
+import { buildInterestModel, createStageMetrics, GridGeom } from "./interest_report.js";
+import { parseSeedArgs } from "./seed_args.js";
 
-const DEFAULT_DSL_PATHS = ["bench/user.dsl", "bench/user_one_hall.dsl"];
+const DEFAULT_DSL_PATHS = ["user.dsl", "user_one_hall.dsl"].map(name => fileURLToPath(new URL(name, import.meta.url)));
+const DEFAULT_SEEDS = Array.from({ length: 20 }, (_, i) => i + 1);
 const DIRS = ["north", "south", "east", "west"];
 const MAX_DEPTH = 3;
-const argv = process.argv.slice(2);
-const selectedDsl = argv.indexOf("--dsl");
-const DSL_PATHS = selectedDsl >= 0 ? [argv[selectedDsl + 1]] : DEFAULT_DSL_PATHS;
-const seedArgs = selectedDsl >= 0
-    ? argv.filter((value, index) => index !== selectedDsl && index !== selectedDsl + 1)
-    : argv;
-const seeds = seedArgs
-    .filter(value => !Number.isNaN(Number(value))).map(Number);
-if (!seeds.length) seeds.push(...Array.from({ length: 20 }, (_, index) => index + 1));
 
-function cloneState(state) {
-    return {
-        ...state,
-        cells: state.cells.slice(),
-        rooms: state.rooms.map(room => ({ ...room, rules: room.rules })),
-    };
+// Native registries put parents before descendants. Root indices remain the
+// unchanged prefix when replacing a subtree; local compiled rules use indices.
+function rootOwners(rooms) {
+    const roots = new Int32Array(rooms.length);
+    for (const room of rooms) roots[room.index] = room.parent < 0 ? room.index : roots[room.parent];
+    return roots;
 }
 
-function externalAdjacency(state, childIdxs) {
-    const names = new Set();
-    for (const childIdx of childIdxs) {
-        for (const rule of state.rooms[childIdx].rules) {
-            for (const name of rule.externalTargets || []) names.add(name);
+function copyRegistry(rooms, retained) {
+    const remap = new Map(retained.map((old, index) => [old, index]));
+    // Authored inside specs are read-only native inputs, not compiled mutable
+    // state. Leave their deep scope graph out of the platform clone traversal.
+    const copy = structuredClone(retained.map(index => {
+        const { inside, ...compiled } = rooms[index];
+        return compiled;
+    }));
+    for (let i = 0; i < copy.length; i++) copy[i].inside = rooms[retained[i]].inside;
+    const rules = new Set(), guides = new Set();
+    const mapGuide = guide => {
+        if (guides.has(guide)) return;
+        guides.add(guide);
+        guide.targets = new Set([...guide.targets].map(index => remap.get(index)));
+    };
+    const mapRule = rule => {
+        if (rules.has(rule)) return;
+        rules.add(rule);
+        rule.subject = remap.get(rule.subject);
+        if (rule.targets) rule.targets = rule.targets.map(index => remap.get(index));
+        if (rule.targetCwls) rule.targetCwls = new Map([...rule.targetCwls].map(([index, width]) => [remap.get(index), width]));
+        if (rule.frontageByTarget) rule.frontageByTarget = new Map([...rule.frontageByTarget].map(([index, guide]) => {
+            mapGuide(guide);
+            return [remap.get(index), guide];
+        }));
+        if (rule.src) mapRule(rule.src);
+    };
+    for (const room of copy) {
+        room.index = remap.get(room.index);
+        if (room.parent >= 0) room.parent = remap.get(room.parent);
+        if (room.childIdxs) room.childIdxs = room.childIdxs.filter(index => remap.has(index)).map(index => remap.get(index));
+        if (!room.childIdxs?.length) delete room.childIdxs;
+        for (const rule of room.rules) mapRule(rule);
+        for (const guide of room.frontageGuides ?? []) mapGuide(guide);
+    }
+    return { rooms: copy, remap };
+}
+
+export function projectRootFootprints(state) {
+    const rootOf = rootOwners(state.rooms);
+    const retained = state.rooms.filter(room => room.parent < 0).map(room => room.index);
+    const { rooms } = copyRegistry(state.rooms, retained);
+    return { ...state, rooms, cells: Int32Array.from(state.cells, owner => rootOf[owner]) };
+}
+
+// Rebuild every exchanged subtree, including a donor's, through the same quota,
+// partition and recursive ownership rules as delivery. Unaffected trees retain
+// their exact geometry. No orphaned old child is left in the live registry.
+export function reconstructRootCandidate(delivered, rootCells, seed) {
+    const rootOf = rootOwners(delivered.rooms), changed = new Set();
+    for (let i = 0; i < rootCells.length; i++) {
+        const before = rootOf[delivered.cells[i]], after = rootCells[i];
+        if (before !== after) { changed.add(before); changed.add(after); }
+    }
+    const retained = delivered.rooms.filter(room => room.parent < 0 || !changed.has(rootOf[room.index])).map(room => room.index);
+    const { rooms, remap } = copyRegistry(delivered.rooms, retained);
+    const state = { ...delivered, rooms, cells: delivered.cells.slice() };
+    for (let i = 0; i < rootCells.length; i++) {
+        state.cells[i] = changed.has(rootCells[i]) ? remap.get(rootCells[i]) : remap.get(delivered.cells[i]);
+    }
+    const warnings = [], warn = I.makeWarningSink(warnings);
+    const queue = [...changed].sort((a, b) => a - b).map(index => remap.get(index));
+    for (let cursor = 0; cursor < queue.length; cursor++) {
+        const index = queue[cursor];
+        if (!state.rooms[index].inside) continue;
+        const error = I.solveInside(state, index, warnings, seed, warn);
+        if (error) return { error, warnings };
+        queue.push(...state.rooms[index].childIdxs ?? []);
+    }
+    const activeIdxs = state.rooms.filter(room => !room.childIdxs?.length).map(room => room.index);
+    const mask = new Set(state.cells.keys());
+    if (!I.validChildPartition(state, activeIdxs, mask, state.cells)) {
+        return { error: "candidate is not a complete connected active-leaf partition", warnings };
+    }
+    return { state, activeIdxs, warnings };
+}
+
+// A required ALL rule supplies separate families; an ANY supplies one choice.
+// A genuine local alternative removes the need to reserve exterior frontage.
+function frontageFamilies(delivered, parentIdx) {
+    const rootIds = new Map(delivered.rooms.filter(room => room.parent < 0).map(room => [room.id, room.index]));
+    const families = new Map();
+    for (const childIdx of delivered.rooms[parentIdx].childIdxs ?? []) {
+        for (const rule of delivered.rooms[childIdx].rules) {
+            if (rule.kind !== "connect" || !rule.required || !rule.externalTargets?.length
+                || (rule.any && rule.targets.some(target => target !== rule.subject))) continue;
+            const targets = [...new Set(rule.externalTargets.map(name => rootIds.get(name)))]
+                .filter(index => index !== undefined && index !== parentIdx).sort((a, b) => a - b);
+            for (const members of rule.any ? [targets] : targets.map(index => [index])) {
+                if (!members.length) continue;
+                const key = members.join(",");
+                families.set(key, { targets: new Set(members), names: members.map(index => delivered.rooms[index].id) });
+            }
         }
     }
-    const out = {};
-    for (const name of names) {
-        const room = state.rooms.find(candidate => candidate.id === name && candidate.parent === -1);
-        if (!room) continue;
-        out[name] = new Set();
-        for (let index = 0; index < state.cells.length; index++) {
-            if (state.cells[index] === room.index) out[name].add(index);
-        }
+    return [...families.values()];
+}
+
+export function childQuality(state, childIdxs) {
+    const regions = I.collectStats(state).regions();
+    let aspect = 0, side = 0, nonRect = 0, deviation = 0, low = Infinity, high = 0;
+    for (const index of childIdxs) {
+        const room = state.rooms[index], box = regions.bounds(index);
+        const ratio = regions.size(index) / room.quota;
+        deviation += Math.abs(ratio - 1);
+        low = Math.min(low, ratio); high = Math.max(high, ratio);
+        const width = (box.x1 - box.x0 + 1) * state.cellW;
+        const height = (box.y1 - box.y0 + 1) * state.cellH;
+        if (room.ratioMax > 0 && Math.max(width, height) / Math.min(width, height) - room.ratioMax > 1e-6) aspect++;
+        if (room.sideMin > 0 && room.sideMin - Math.min(width, height) > 1e-6) side++;
+        if (room.rect && !regions.rectangle(index)) nonRect++;
     }
-    return out;
-}
-
-function externalUnion(extAdj) {
-    const out = new Set();
-    for (const cells of Object.values(extAdj)) {
-        for (const index of cells) out.add(index);
-    }
-    return out;
-}
-
-function parentFrontage(state, parentIdx, extAdj, childIdxs) {
-    const region = childIdxs
-        ? I.unionCells(state, childIdxs)
-        : new Set(state.cells.map((owner, index) => owner === parentIdx ? index : -1).filter(index => index >= 0));
-    return I.straightSharedRun(state, region, externalUnion(extAdj));
-}
-
-function childQuality(state, childIdxs) {
-    const stats = I.collectStats(state);
-    const ratios = childIdxs.map(childIdx => stats.sizes[childIdx] / state.rooms[childIdx].quota);
-    let aspect = 0;
-    let side = 0;
-    for (const childIdx of childIdxs) {
-        const room = state.rooms[childIdx];
-        const extent = stats.bbox[childIdx];
-        const width = (extent.x1 - extent.x0 + 1) * state.cellW;
-        const height = (extent.y1 - extent.y0 + 1) * state.cellH;
-        if (room.ratioMax > 0 && Math.max(width, height) / Math.min(width, height) > room.ratioMax + 1e-6) aspect++;
-        if (room.sideMin > 0 && Math.min(width, height) < room.sideMin - 1e-6) side++;
-    }
-    return {
-        deviation: ratios.reduce((sum, ratio) => sum + Math.abs(ratio - 1), 0) / ratios.length,
-        siblingRatio: Math.max(...ratios) / Math.min(...ratios),
-        aspect,
-        side,
-    };
-}
-
-function deliveredAreaDeviation(state, activeIdxs) {
-    const stats = I.collectStats(state);
-    const values = activeIdxs.filter(roomIdx => state.rooms[roomIdx].area > 0).map(roomIdx => {
-        const target = state.rooms[roomIdx].area / (state.cellW * state.cellH);
-        return Math.abs(stats.sizes[roomIdx] / target - 1);
-    });
-    return values.reduce((sum, value) => sum + value, 0) / values.length;
+    return { deviation: deviation / childIdxs.length, siblingRatio: high / low, aspect, side, nonRect };
 }
 
 function compareChildQuality(a, b) {
-    return (a.aspect - b.aspect)
-        || (a.side - b.side)
-        || (a.deviation - b.deviation)
-        || (a.siblingRatio - b.siblingRatio);
+    return a.nonRect - b.nonRect || a.aspect - b.aspect || a.side - b.side
+        || a.deviation - b.deviation || a.siblingRatio - b.siblingRatio;
 }
 
-function outerRules(state) {
-    return state.rooms.flatMap(room => room.rules)
-        .filter(rule => rule.required && state.rooms[rule.subject].parent === -1);
-}
-
-function certifiedStates(delivered, parentIdx, childIdxs) {
-    const initial = cloneState(delivered);
-    for (let index = 0; index < initial.cells.length; index++) {
-        if (childIdxs.includes(initial.cells[index])) initial.cells[index] = parentIdx;
-    }
-    initial.rooms[parentIdx].childIdxs = undefined;
-    const baselineCells = initial.cells.slice();
-    const extAdj = externalAdjacency(initial, childIdxs);
-    const baselineRun = parentFrontage(initial, parentIdx, extAdj);
-    const active = state => state.rooms.filter(room => room.parent === -1).map(room => room.index);
-    const rules = outerRules(initial);
-    const allowFlip = (a, b) => initial.rooms[a]?.parent === -1 && initial.rooms[b]?.parent === -1;
-    const queue = [{ cells: baselineCells, depth: 0, moves: [] }];
-    const seen = new Set([baselineCells.join(",")]);
-    const certified = [];
+function* certifiedStates(delivered, parentIdx, families, search) {
+    const state = projectRootFootprints(delivered);
+    const active = state.rooms.map(room => room.index);
+    const rules = state.rooms.flatMap(room => room.rules).filter(rule => rule.required);
+    const runs = () => families.map(family => I.straightFrontageRun(state, parentIdx, family.targets));
+    search.baselineRuns = runs();
+    const queue = [{ cells: state.cells.slice(), depth: 0, moves: [] }];
+    const seen = new Set([state.cells.join(",")]);
+    const label = delivered.rooms[parentIdx].id.replaceAll("~", "~0").replaceAll("/", "~1");
     for (let cursor = 0; cursor < queue.length; cursor++) {
         const entry = queue[cursor];
-        initial.cells.set(entry.cells);
+        state.cells.set(entry.cells);
+        let stats;
         if (entry.depth > 0) {
-            const candidateAdj = externalAdjacency(initial, childIdxs);
-            const run = parentFrontage(initial, parentIdx, candidateAdj);
-            if (run > baselineRun && I.deliveredRequiredViolationCount(initial, active(initial)) === 0) {
-                certified.push({ cells: initial.cells.slice(), run, moves: entry.moves });
+            const candidateRuns = runs();
+            if (candidateRuns.some((run, i) => run > search.baselineRuns[i])
+                && I.deliveredRequiredViolationCount(state, active, stats = I.collectStats(state)) === 0) {
+                search.certified++;
+                yield { cells: entry.cells, runs: candidateRuns, moves: entry.moves };
             }
         }
         if (entry.depth === MAX_DEPTH) continue;
-        for (const dir of DIRS) {
-            for (const grow of [true, false]) {
-                initial.cells.set(entry.cells);
-                const stats = I.collectStats(initial);
-                if (I.trySlide(initial, parentIdx, dir, grow, active(initial), undefined, allowFlip,
-                    Infinity, stats, new Map(), rules) === null) continue;
-                const key = initial.cells.join(",");
-                if (seen.has(key)) continue;
-                seen.add(key);
-                queue.push({
-                    cells: initial.cells.slice(),
-                    depth: entry.depth + 1,
-                    moves: entry.moves.concat(`loud:${grow ? "grow" : "shrink"}:${dir}`),
-                });
-            }
+        stats ??= I.collectStats(state);
+        // All eight moves start from the same immutable queued observation.
+        const satisfaction = new Map();
+        for (const dir of DIRS) for (const grow of [true, false]) {
+            state.cells.set(entry.cells);
+            if (I.trySlide(state, parentIdx, dir, grow, active, undefined, () => true,
+                { feasibilityOnly: true, initialStats: stats, initialSatisfaction: satisfaction, rules }) === null) continue;
+            const key = state.cells.join(",");
+            if (seen.has(key)) continue;
+            seen.add(key);
+            queue.push({ cells: state.cells.slice(), depth: entry.depth + 1,
+                moves: entry.moves.concat(`${label}:${grow ? "grow" : "shrink"}:${dir}`) });
         }
     }
-    initial.cells.set(baselineCells);
-    return { initial, baselineRun, certified, explored: seen.size };
-}
-
-function repaintChildren(state, parentIdx, childIdxs) {
-    const mask = new Set();
-    for (let index = 0; index < state.cells.length; index++) {
-        if (state.cells[index] === parentIdx) {
-            mask.add(index);
-            state.cells[index] = -1;
-        }
-    }
-    const quota = mask.size / childIdxs.length;
-    for (const childIdx of childIdxs) state.rooms[childIdx].quota = quota;
-    const extAdj = externalAdjacency(state, childIdxs);
-    const stripe = I.stripeCandidates(state, childIdxs, mask, extAdj);
-    if (!stripe || stripe.unsat || stripe.ragged) return null;
-    state.cells.set(stripe.cells);
-    const siblingFlip = (a, b) => state.rooms[a].parent === parentIdx && state.rooms[b].parent === parentIdx;
-    I.optimizeBoundary(state, childIdxs, extAdj, siblingFlip);
-    return childQuality(state, childIdxs);
-}
-
-function probeRun(result) {
-    const delivered = result.state;
-    const parentIdx = delivered.rooms.findIndex(room => room.inside && room.childIdxs?.length);
-    if (parentIdx < 0) throw new Error("no delivered inside parent");
-    const childIdxs = delivered.rooms[parentIdx].childIdxs;
-    const baseline = childQuality(delivered, childIdxs);
-    const baselineArea = deliveredAreaDeviation(delivered, result.activeIdxs);
-    const baselineFull = I.finalPolishQuality(delivered, result.activeIdxs);
-    const search = certifiedStates(delivered, parentIdx, childIdxs);
-    const savedQuotas = childIdxs.map(childIdx => delivered.rooms[childIdx].quota);
-    let best = null;
-    let valid = 0;
-    const eligible = [];
-    for (const certificate of search.certified) {
-        const candidate = cloneState(search.initial);
-        childIdxs.forEach((childIdx, index) => candidate.rooms[childIdx].quota = savedQuotas[index]);
-        candidate.cells.set(certificate.cells);
-        candidate.rooms[parentIdx].childIdxs = childIdxs.slice();
-        const quality = repaintChildren(candidate, parentIdx, childIdxs);
-        if (!quality) continue;
-        const activeIdxs = result.activeIdxs.filter(roomIdx => !childIdxs.includes(roomIdx)).concat(childIdxs);
-        if (I.deliveredRequiredViolationCount(candidate, activeIdxs) !== 0) continue;
-        valid++;
-        if (quality.aspect > baseline.aspect || quality.side > baseline.side) continue;
-        if (quality.deviation >= baseline.deviation - 1e-9
-            && quality.siblingRatio >= baseline.siblingRatio - 1e-9) continue;
-        const area = deliveredAreaDeviation(candidate, activeIdxs);
-        const full = I.finalPolishQuality(candidate, activeIdxs);
-        eligible.push({ moves: certificate.moves, quality, area, full });
-        if (!best || compareChildQuality(quality, best.quality) < 0) best = {
-            ...certificate,
-            quality,
-            area,
-            full,
-        };
-    }
-    return { baseline, baselineArea, baselineFull, search, valid, best, eligible };
+    search.explored = seen.size;
 }
 
 function mean(values) {
-    return values.reduce((sum, value) => sum + value, 0) / values.length;
+    if (!values.length) return null;
+    let scale = 0, sum = 0;
+    for (const value of values) { scale = Math.max(scale, value); sum += value; }
+    if (Number.isFinite(sum)) return sum / values.length;
+    if (!Number.isFinite(scale)) return scale;
+    return values.reduce((sum, value) => sum + value / scale, 0) / values.length * scale;
 }
 
-for (const dslPath of DSL_PATHS) {
-    const text = readFileSync(dslPath, "utf8");
-    const runs = [];
-    console.log(`\n=== ${dslPath} ===`);
-    for (const seed of seeds) {
-        const result = optimizeGrid(parseDSL(text), { seed });
-        if (result.error) throw new Error(`${dslPath} seed ${seed}: ${result.error}`);
-        const run = probeRun(result);
-        runs.push(run);
-        const best = run.best;
-        const shape = best ? `${run.baselineFull.sideViolations}/${run.baselineFull.aspectViolations} -> ${best.full.sideViolations}/${best.full.aspectViolations}` : "none";
-        const bloat = best ? `${run.baselineFull.hallwayBloat.toFixed(2)} -> ${best.full.hallwayBloat.toFixed(2)}` : "none";
-        console.log(`seed ${seed}: frontage ${run.search.baselineRun.toFixed(1)} -> ${best ? best.run.toFixed(1) : "none"}, explored ${run.search.explored}, certified ${run.search.certified.length}, valid ${run.valid}, area ${run.baselineArea.toFixed(3)} -> ${best ? best.area.toFixed(3) : "none"}, shape ${shape}, bloat ${bloat}, moves ${best ? best.moves.join(" + ") : "none"}`);
-        if (seeds.length === 1) {
-            for (const candidate of run.eligible) {
-                console.log(`  option area ${candidate.area.toFixed(3)}, bloat ${candidate.full.hallwayBloat.toFixed(2)}, child ${candidate.quality.deviation.toFixed(3)}/${candidate.quality.siblingRatio.toFixed(3)}, shape ${candidate.full.sideViolations}/${candidate.full.aspectViolations}: ${candidate.moves.join(" + ")}`);
-            }
+export function probeFrontageResult(result, model) {
+    if (result.error) throw new Error(result.error);
+    const delivered = result.state, measure = createStageMetrics(model);
+    const area = state => mean(measure(new GridGeom(model, state)).area);
+    const baselineArea = area(delivered), baselineFull = I.finalPolishQuality(delivered, result.activeIdxs);
+    const scopes = [];
+    for (const parent of delivered.rooms) {
+        if (parent.parent >= 0 || !parent.childIdxs?.length) continue;
+        const families = frontageFamilies(delivered, parent.index);
+        if (!families.length) continue;
+        const baseline = childQuality(delivered, parent.childIdxs);
+        const search = { explored: 0, certified: 0, baselineRuns: [] };
+        const scope = { parent: parent.id, families: families.map(family => family.names), baseline,
+            baselineArea, baselineFull, search, valid: 0, eligible: [], best: null, rejectedPartitions: 0 };
+        for (const certificate of certifiedStates(delivered, parent.index, families, search)) {
+            const candidate = reconstructRootCandidate(delivered, certificate.cells, result.seed);
+            if (candidate.error) { scope.rejectedPartitions++; continue; }
+            const { state, activeIdxs } = candidate;
+            if (I.deliveredRequiredViolationCount(state, activeIdxs) !== 0) continue;
+            scope.valid++;
+            const quality = childQuality(state, state.rooms[parent.index].childIdxs);
+            if (quality.nonRect > baseline.nonRect || quality.aspect > baseline.aspect || quality.side > baseline.side) continue;
+            if (quality.deviation >= baseline.deviation - 1e-9 && quality.siblingRatio >= baseline.siblingRatio - 1e-9) continue;
+            const option = { moves: certificate.moves, runs: certificate.runs, quality,
+                area: area(state), full: I.finalPolishQuality(state, activeIdxs), warnings: candidate.warnings };
+            scope.eligible.push(option);
+            if (!scope.best || compareChildQuality(quality, scope.best.quality) < 0) scope.best = { ...option, state, activeIdxs };
         }
+        scopes.push(scope);
     }
-    const available = runs.filter(run => run.valid);
-    const viable = runs.filter(run => run.best);
-    const baselineDeviation = mean(runs.map(run => run.baseline.deviation));
-    const baselineRatio = mean(runs.map(run => run.baseline.siblingRatio));
-    const candidateDeviation = mean(runs.map(run => run.best?.quality.deviation ?? run.baseline.deviation));
-    const candidateRatio = mean(runs.map(run => run.best?.quality.siblingRatio ?? run.baseline.siblingRatio));
-    const baselineAspect = runs.reduce((sum, run) => sum + run.baseline.aspect, 0);
-    const baselineSide = runs.reduce((sum, run) => sum + run.baseline.side, 0);
-    const candidateAspect = runs.reduce((sum, run) => sum + (run.best?.quality.aspect ?? run.baseline.aspect), 0);
-    const candidateSide = runs.reduce((sum, run) => sum + (run.best?.quality.side ?? run.baseline.side), 0);
-    console.log(`required-valid availability ${available.length}/${runs.length}; quality-eligible ${viable.length}/${runs.length}`);
-    console.log(`child deviation ${baselineDeviation.toFixed(3)} -> ${candidateDeviation.toFixed(3)}, sibling ratio ${baselineRatio.toFixed(3)} -> ${candidateRatio.toFixed(3)}, aspect ${baselineAspect} -> ${candidateAspect}, side_min ${baselineSide} -> ${candidateSide}`);
+    return { scopes, baselineArea, baselineFull };
 }
+
+const fmt = value => value === null ? "n/a" : value !== 0 && Math.abs(value) < 0.001 ? value.toExponential(6) : value.toFixed(3);
+const bloat = (full, field) => full.hallwayCount ? full[field] : null;
+
+export function runFrontageProbe(argv = process.argv.slice(2), log = console.log) {
+    let selected;
+    const seedArgs = [];
+    for (let i = 0; i < argv.length; i++) {
+        if (argv[i] !== "--dsl") { seedArgs.push(argv[i]); continue; }
+        if (selected !== undefined || !argv[i + 1] || argv[i + 1].startsWith("--")) throw new Error("Expected one --dsl <file> selector");
+        selected = argv[++i];
+    }
+    const seeds = parseSeedArgs(seedArgs, DEFAULT_SEEDS);
+    for (const dslPath of selected === undefined ? DEFAULT_DSL_PATHS : [selected]) {
+        const parsed = parseDSL(readFileSync(dslPath, "utf8"));
+        const model = buildInterestModel(parsed);
+        const runs = [];
+        log(`\n=== ${dslPath} ===`);
+        for (const [ordinal, seed] of seeds.entries()) {
+            const result = optimizeGrid(parsed, { seed });
+            if (result.error) throw new Error(`${dslPath} seed ${seed}: ${result.error}`);
+            log(`run ${ordinal + 1}, requested ${seed}, delivered ${result.seed}, attempt ${result.attempt}, baseline unsatisfied ${result.unsatisfied.length}`);
+            for (const warning of new Set([...(parsed.warnings ?? []), ...result.warnings])) log(`  warning: ${warning}`);
+            const run = probeFrontageResult(result, model);
+            if (!run.scopes.length) log("  no root scope with a mandatory child exterior connection; experiment inapplicable");
+            for (const scope of run.scopes) {
+                const best = scope.best;
+                const families = scope.families.map((names, i) => `${names.join(" OR ")}: ${fmt(scope.search.baselineRuns[i])} -> ${best ? fmt(best.runs[i]) : "none"}`).join("; ");
+                log(`  scope ${JSON.stringify(scope.parent)}, frontage cm [${families}], explored ${scope.search.explored}, certified ${scope.search.certified}, native hard-valid ${scope.valid}, quality-eligible ${scope.eligible.length}, partition failures ${scope.rejectedPartitions}`);
+                log(`    observed area-share deviation ${fmt(scope.baselineArea)} -> ${best ? fmt(best.area) : "none"}; child quota deviation ${fmt(scope.baseline.deviation)} -> ${best ? fmt(best.quality.deviation) : "none"}; quota-normalized sibling ratio ${fmt(scope.baseline.siblingRatio)} -> ${best ? fmt(best.quality.siblingRatio) : "none"}; moves ${best ? best.moves.join(" + ") : "none"}`);
+                log(`    full shape side/aspect/nonrect ${scope.baselineFull.sideViolations}/${scope.baselineFull.aspectViolations}/${scope.baselineFull.nonRect} -> ${best ? `${best.full.sideViolations}/${best.full.aspectViolations}/${best.full.nonRect}` : "none"}; hallway bloat mean/worst ${fmt(bloat(scope.baselineFull, "hallwayBloat"))}/${fmt(bloat(scope.baselineFull, "hallwayBloatWorst"))} -> ${best ? `${fmt(bloat(best.full, "hallwayBloat"))}/${fmt(bloat(best.full, "hallwayBloatWorst"))}` : "none"}`);
+                if (seeds.length === 1) for (const candidate of scope.eligible) {
+                    log(`    option area-share ${fmt(candidate.area)}, hallway bloat ${fmt(bloat(candidate.full, "hallwayBloat"))}/${fmt(bloat(candidate.full, "hallwayBloatWorst"))}, child ${fmt(candidate.quality.deviation)}/${fmt(candidate.quality.siblingRatio)}, native full shape side/aspect/nonrect ${candidate.full.sideViolations}/${candidate.full.aspectViolations}/${candidate.full.nonRect}: ${candidate.moves.join(" + ")}`);
+                }
+                for (const warning of best?.warnings ?? []) log(`    candidate warning: ${warning}`);
+            }
+            // No ownership grids or completed BFS queues enter cohort storage.
+            runs.push({ scopes: run.scopes.map(scope => ({ parent: scope.parent,
+                baseline: scope.baseline, candidate: scope.best?.quality ?? scope.baseline,
+                baselineArea: scope.baselineArea, candidateArea: scope.best?.area ?? scope.baselineArea,
+                baselineFull: scope.baselineFull, candidateFull: scope.best?.full ?? scope.baselineFull })),
+                valid: run.scopes.filter(scope => scope.valid).length, eligible: run.scopes.filter(scope => scope.best).length });
+        }
+        const scopes = runs.reduce((sum, run) => sum + run.scopes.length, 0);
+        log(`native hard-valid availability: ${runs.filter(run => run.valid).length}/${runs.length} requested runs, ${runs.reduce((sum, run) => sum + run.valid, 0)}/${scopes} applicable scopes`);
+        log(`quality-eligible: ${runs.filter(run => run.eligible).length}/${runs.length} requested runs, ${runs.reduce((sum, run) => sum + run.eligible, 0)}/${scopes} applicable scopes`);
+        const cohorts = new Map();
+        for (const run of runs) for (const scope of run.scopes) {
+            if (!cohorts.has(scope.parent)) cohorts.set(scope.parent, []);
+            cohorts.get(scope.parent).push(scope);
+        }
+        for (const [parent, rows] of cohorts) {
+            const average = (which, field) => mean(rows.map(row => row[which][field]));
+            const averageBloat = which => mean(rows.filter(row => row[which].hallwayCount).map(row => row[which].hallwayBloat));
+            const total = (which, field) => rows.reduce((sum, row) => sum + row[which][field], 0);
+            log(`scope ${JSON.stringify(parent)} cohort (${rows.length} observations, baseline fallback when no eligible proposal): child quota deviation ${fmt(average("baseline", "deviation"))} -> ${fmt(average("candidate", "deviation"))}, quota-normalized sibling ratio ${fmt(average("baseline", "siblingRatio"))} -> ${fmt(average("candidate", "siblingRatio"))}, aspect ${total("baseline", "aspect")} -> ${total("candidate", "aspect")}, side ${total("baseline", "side")} -> ${total("candidate", "side")}, nonrect ${total("baseline", "nonRect")} -> ${total("candidate", "nonRect")}`);
+            log(`  area-share deviation ${fmt(mean(rows.map(row => row.baselineArea).filter(value => value !== null)))} -> ${fmt(mean(rows.map(row => row.candidateArea).filter(value => value !== null)))}, hallway bloat mean ${fmt(averageBloat("baselineFull"))} -> ${fmt(averageBloat("candidateFull"))}; full side/aspect/nonrect ${total("baselineFull", "sideViolations")}/${total("baselineFull", "aspectViolations")}/${total("baselineFull", "nonRect")} -> ${total("candidateFull", "sideViolations")}/${total("candidateFull", "aspectViolations")}/${total("candidateFull", "nonRect")}`);
+        }
+        log("Scope proposals are independent; evidence is bounded root-wall exchange plus native reconstruction, not an exhaustive feasibility result.");
+    }
+}
+
+if (import.meta.main) runFrontageProbe();

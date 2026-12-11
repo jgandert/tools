@@ -1,48 +1,39 @@
-// Multi-seed bench over the current default index.html DSL with an aggregate line.
-// Usage: bun bench/bench_seeds.js [k] [--workers] [seed...]
-// LO_PATH lets a before/after run point at a snapshot in temp/pipeline_backups/
-const { wongLiuSimulatedAnnealing } = require(process.env.LO_PATH || "../sa_optimized.js");
+// Time raw SA on the default editor; LO_PATH can select a solver snapshot.
+// Usage: [LO_PATH=<snapshot>] bun bench/bench_seeds.js [k] [--workers] [seed...]
+const { readDefaultExample } = require("../default_example_cli.js");
 const { parseDSL } = require("../parser.js");
-const fs = require("fs");
-const path = require("path");
+const { parseEffortAndSeeds, seedLabel, checkedCost, hasRequiredRules, checkedFailures, meanCosts, withoutSolverLogs } = require("./sa_bench.js");
 
-const args = process.argv.slice(2);
-const forceWorkers = args.includes("--workers");
-const rest = args.filter(a => a !== "--workers");
-const k = parseInt(rest[0] || "2", 10);
-const seeds = (rest.slice(1).length ? rest.slice(1) : ["42", "43", "44"]).map(Number);
-
-const text = fs.readFileSync(path.join(__dirname, "..", "index.html"), "utf8");
-const dsl = text.match(/<textarea[^>]*>([\s\S]*?)<\/textarea>/)[1];
-const { config, modules } = parseDSL(dsl);
-
-const origLog = console.log;
-
-(async () => {
-    const rows = [];
+async function main(args) {
+    const forceWorkers = args.includes("--workers");
+    const { k: override, seeds } = parseEffortAndSeeds(args.filter(arg => arg !== "--workers"));
+    const { dsl, parsed } = readDefaultExample();
+    const { wongLiuSimulatedAnnealing } = require(process.env.LO_PATH || "../sa_optimized.js");
+    const requiredRulesActive = hasRequiredRules(parsed.modules);
+    const k = override ?? parsed.config.k ?? 2;
+    const costs = [];
+    let satisfied = 0, unsatTotal = 0;
     for (const seed of seeds) {
-        console.log = () => {
-        };
-        const t0 = performance.now();
-        const result = await wongLiuSimulatedAnnealing(modules, {
-            k,
-            iter: 1, ...config,
-            seed,
-            forceWorkers,
+        const { modules, config } = parseDSL(dsl);
+        const settings = { iter: 1, ...config, k, seed, forceWorkers };
+        const { result, ms } = await withoutSolverLogs(async () => {
+            const start = performance.now();
+            const result = await wongLiuSimulatedAnnealing(modules, settings);
+            return { result, ms: Math.round(performance.now() - start) };
         });
-        const ms = Math.round(performance.now() - t0);
-        console.log = origLog;
-        const unsat = (result.unsatisfied ?? []).map(u => `${u.roomId}.${u.type}`);
-        rows.push({ seed, cost: result.cost, ms, unsat });
-        console.log(`seed ${seed}  cost=${Math.round(result.cost).toLocaleString().padStart(12)}`
-            + `  ${String(ms).padStart(6)}ms  unsat=${unsat.length}  ${unsat.join(",")}`);
+        const label = seedLabel(seed);
+        const cost = checkedCost(result.cost, `Seed ${label}`);
+        const misses = checkedFailures(result, requiredRulesActive, `Seed ${label}`).map(failure => `${failure.roomId}.${failure.type}`);
+        costs.push(cost);
+        if (!misses.length) satisfied++;
+        unsatTotal += misses.length;
+        console.log(`seed ${label}  cost=${Math.round(cost).toLocaleString().padStart(12)}`
+            + `  ${String(ms).padStart(6)}ms  unsat=${requiredRulesActive ? misses.length : "n/a"}  ${misses.join(",")}`);
     }
-    const satisfied = rows.filter(r => r.unsat.length === 0).length;
     console.log(`AGG ${JSON.stringify({
-        k, workers: forceWorkers, seeds: seeds.join("/"),
-        avgCost: Math.round(rows.reduce((s, r) => s + r.cost, 0) / rows.length),
-        satisfiedSeeds: `${satisfied}/${rows.length}`,
-        unsatTotal: rows.reduce((s, r) => s + r.unsat.length, 0),
-        costs: rows.map(r => Math.round(r.cost)),
+        k, workers: forceWorkers, seeds: seeds.map(seedLabel).join("/"), avgCost: Math.round(meanCosts(costs)),
+        requiredRulesActive, satisfiedSeeds: requiredRulesActive ? `${satisfied}/${costs.length}` : null,
+        unsatTotal: requiredRulesActive ? unsatTotal : null, costs,
     })}`);
-})();
+}
+main(process.argv.slice(2)).catch(error => { console.error(error.message); process.exitCode = 1; });

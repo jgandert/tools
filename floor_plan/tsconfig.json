@@ -1,0 +1,16 @@
+{
+  "compilerOptions": {
+    "allowJs": true,
+    "checkJs": true,
+    "noEmit": true,
+    "strict": false,
+    "target": "ES2023",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "lib": ["ES2023", "DOM", "WebWorker"],
+    "types": ["node", "bun"],
+    "skipLibCheck": true
+  },
+  "include": ["*.js", "*.d.ts", "bench/*.js", "scripts/*.cjs", "test_fixtures/*.cjs", "eslint.config.cjs"],
+  "exclude": ["node_modules", "temp"]
+}

@@ -1,4 +1,5 @@
-const fs = require("fs");
+const finishTest = require("./scripts/test-completion.cjs");
+const { readDefaultExample } = require("./default_example_cli.js");
 const { parseDSL } = require("./parser.js");
 const { attachDominanceHints, optimizeParsed } = require("./orchestrator.js");
 const { printRuleReport, renderRuleReportHtml } = require("./rule_report_ui.js");
@@ -148,6 +149,50 @@ async function main() {
     assert(sa.rooms.length === 2, "SA result returns both rooms");
     assert(sa.rooms.every(room => !room.parts), "SA result keeps rectangular room schema");
 
+    // A genuine singleton has its own dimensions and objective. Its identifier
+    // is never reserved for an implementation-only companion room.
+    const singletonParsed = parseDSL(`
+        algo sa
+        seed 1
+        canvas 20x20
+        room _dummy area=5x10
+        _dummy at west required
+    `);
+    const nestedSingletonParsed = parseDSL(`
+        algo sa
+        seed 1
+        canvas 20x20
+        room shell area=10x10
+        inside shell {
+            room _dummy area=4x5
+        }
+    `);
+    let singleton, nestedSingleton;
+    console.log = () => {};
+    try {
+        singleton = await optimizeParsed(singletonParsed);
+        nestedSingleton = await optimizeParsed(nestedSingletonParsed);
+    } finally {
+        console.log = originalLog;
+    }
+    assert(singletonParsed.errors.length === 0 && nestedSingletonParsed.errors.length === 0,
+        "root and nested singleton DSL parse");
+    assert(singleton.rooms.length === 1 && singleton.rooms[0].id === "_dummy",
+        "a genuine root room named _dummy is retained");
+    assert(singleton.rooms[0].w * singleton.rooms[0].h === 50,
+        "singleton area is not displaced by a synthetic companion");
+    assert(singleton.unsatisfied.length === 0 && Number.isFinite(singleton.cost),
+        "singleton retains its required verdict and finite normalized cost");
+    assert(singleton.breakdown && singleton.ruleReport.scopes[0].totalCost === singleton.cost,
+        "singleton reports the same delivered objective as the public result");
+    const onlyChild = nestedSingleton.rooms[0].inside.rooms;
+    assert(nestedSingleton.rooms.length === 1 && onlyChild.length === 1 && onlyChild[0].id === "_dummy",
+        "nested singleton retains a genuine _dummy child");
+    assert(onlyChild[0].w * onlyChild[0].h === 20,
+        "nested singleton keeps its requested area when it fits");
+    assert(nestedSingleton.ruleReport.scopes.map(scope => scope.path).join("|") === "top|top / shell",
+        "singletons preserve recursive report scopes");
+
     const warningParsed = parseDSL(`
         algo sa
         seed 2
@@ -164,7 +209,7 @@ async function main() {
     assert(feasibilityWarnings.length === 1 && feasibilityWarnings[0] === warningParsed.warnings[0],
         "optimizeParsed preserves each parser feasibility warning exactly once");
 
-    const browserHtml = fs.readFileSync("index.html", "utf8");
+    const { html: browserHtml, cacheBody } = readDefaultExample(true);
     assert(browserHtml.includes("showParseMessages(errors, warnings)")
         && browserHtml.includes("showParseMessages([], result.warnings || warnings)"),
         "browser displays parser warnings before optimization and propagated result warnings after optimization");
@@ -245,9 +290,7 @@ async function main() {
     });
     assert(hintedConsoleCalls.tables[0][0].whyNot.includes("bath close hall required") && hintedConsoleCalls.tables[0][0].whyNot.includes("20 vs 5 (+15)"), "console prints named magnitude hints with numbers");
 
-    const html = fs.readFileSync("index.html", "utf8");
-    const cacheMatch = html.match(/<script id="default-result-cache" type="application\/json">([\s\S]*?)<\/script>/);
-    const cached = JSON.parse(cacheMatch[1]);
+    const cached = JSON.parse(browserHtml.slice(cacheBody.start, cacheBody.end));
     assert(cached.result.ruleReport.availability === "available", "embedded default cache carries per-rule scores");
     assert(cached.result.ruleReport.dominanceHintBasis === "shared-room-current-penalty-magnitude-correlation", "embedded default cache carries dominance-hint semantics");
     assert(cached.result.ruleReport.weightSemantics?.mode === "compressed-target-temperature-ramp",
@@ -260,9 +303,9 @@ async function main() {
     const cachedHints = cachedAdvisoryMisses.flatMap(rule => rule.dominanceHints);
     assert(cachedHints.every(hint => hint.ruleId.includes("::") && hint.text),
         "embedded default cache scopes and names every available dominance hint");
-    assert(html.includes("<script src=\"rule_report_ui.js\"></script>"), "browser loads per-rule UI renderer");
 
     console.log(`RESULTS: ${passed} passed, 0 failed`);
+    finishTest();
 }
 
 main().catch(error => {

@@ -1,206 +1,103 @@
 #!/usr/bin/env bun
-// Compares direct SA geometry with geometry delivered through optimizeParsed.
+// Compare raw outer SA with native recursive SA delivery at every authored scope.
 // Usage: bun bench/pipeline_audit.js [seed...]
-const fs = require("fs");
-const path = require("path");
+const { readDefaultExample } = require("../default_example_cli.js");
+const { parseDSL } = require("../parser.js");
+const { wongLiuSimulatedAnnealing } = require("../sa_optimized.js");
+const { optimizeParsed } = require("../orchestrator.js");
+const { parseSeedArgs } = require("./seed_args.js");
+const { seedLabel, withoutSolverLogs } = require("./sa_bench.js");
+const { prepareGeometryScope, measureGeometry, emptyGeometryMetrics, addGeometryMetrics, areaErrorM } = require("./sa_geometry.js");
 
-const ROOT = path.join(__dirname, "..");
-const { parseDSL } = require(path.join(ROOT, "parser.js"));
-const { wongLiuSimulatedAnnealing } = require(path.join(ROOT, "sa_optimized.js"));
-const { optimizeParsed } = require(path.join(ROOT, "orchestrator.js"));
-
-const DEFAULT_SEEDS = [42, 43, 44];
-const EPSILON = 1e-6;
-
-function parseSeeds(args) {
-    if (!args.length) {
-        return DEFAULT_SEEDS;
+function requiredMetrics(scope, stats, label) {
+    if (!Array.isArray(scope?.rules) || scope.rules.some(row => row.required && row.satisfied !== null && typeof row.satisfied !== "boolean")) {
+        throw new Error(`${label}: missing native required verdicts`);
     }
-    const seeds = args.map(Number);
-    if (seeds.some(seed => !Number.isFinite(seed))) {
-        throw new Error("Seeds must be finite numbers");
-    }
-    return seeds;
-}
-
-function readDefaultDsl() {
-    const html = fs.readFileSync(path.join(ROOT, "index.html"), "utf8");
-    const match = html.match(/<textarea[^>]*id="rules-input"[^>]*>([\s\S]*?)<\/textarea>/);
-    if (!match) {
-        throw new Error("Could not find #rules-input in index.html");
-    }
-    return match[1].trim();
-}
-
-// Mirrors _runSingleSA's fill-in for rooms without an explicit area.
-function effectiveModules(modules, config) {
-    const effective = modules.map(module => ({ ...module }));
-    let definedArea = 0;
-    const missingArea = [];
-    for (const module of effective) {
-        if (module.area) {
-            definedArea += module.area;
-            continue;
-        }
-        if (module.w && module.h) {
-            definedArea += module.w * module.h;
-            continue;
-        }
-        missingArea.push(module);
-    }
-    if (!missingArea.length || !config.canvasW || !config.canvasH) {
-        return effective;
-    }
-    const areaPerRoom = Math.max(10, config.canvasW * config.canvasH - definedArea) / missingArea.length;
-    for (const module of missingArea) {
-        module.area = areaPerRoom;
-        module.ratioMax = Math.max(module.ratioMax || 0, 6);
-    }
-    return effective;
+    const { total, satisfied, exempt } = stats({ scopes: [scope] });
+    return { requiredUnsat: total - satisfied, requiredTotal: total, requiredExempt: exempt };
 }
 
 function emptyMetrics() {
-    return {
-        rooms: 0,
-        aspectViol: 0,
-        sideViol: 0,
-        worstAspectExcess: 0,
-        worstSideShort: 0,
-        areaErr: 0,
-        requiredUnsat: 0,
-        requiredTotal: 0,
-    };
+    return { ...emptyGeometryMetrics(), requiredUnsat: 0, requiredTotal: 0, requiredExempt: 0 };
 }
 
-function auditScope(modules, config, result) {
-    const metrics = emptyMetrics();
-    const byId = new Map(effectiveModules(modules, config).map(module => [module.id, module]));
-    metrics.requiredUnsat = (result.unsatisfied ?? []).length;
-    metrics.requiredTotal = modules.reduce((total, module) => {
-        return total + (module.rules ?? []).filter(rule => rule.required).length;
-    }, 0);
+function addMetrics(total, local) {
+    addGeometryMetrics(total, local);
+    total.requiredUnsat += local.requiredUnsat;
+    total.requiredTotal += local.requiredTotal;
+    total.requiredExempt += local.requiredExempt;
+}
 
-    for (const room of result.rooms) {
-        const module = byId.get(room.id);
-        if (!module) {
-            continue;
+function auditPipelineScopes(top, root, stats, seed) {
+    const flat = root.ruleReport?.scopes, rows = [], seen = new Set();
+    function visit(scope, delivery, label) {
+        if (delivery?.algo !== "sa") throw new Error(`${label}: expected SA delivery, got ${delivery?.algo}`);
+        const path = delivery.ruleReport?.scopes?.[0]?.path;
+        // The native flat report contains each local scope once in delivered
+        // preorder. Each child also retains its own report, including descendants.
+        const native = flat?.[rows.length];
+        if (typeof path !== "string" || seen.has(path) || native?.path !== path || (!rows.length && path !== "top")) {
+            throw new Error(`${label}: missing, repeated or inconsistent native report scope '${path}'`);
         }
-        const aspect = Math.max(room.w / room.h, room.h / room.w);
-        const ratioMax = module.ratio ? Infinity : (module.ratioMax || config.ratioMax || 3);
-        const sideMin = module.sideMin || (!config.sideMinFlexible && config.sideMin) || 0;
-        const aspectExcess = aspect - ratioMax;
-        const sideShort = sideMin - Math.min(room.w, room.h);
-        metrics.rooms++;
-        if (aspectExcess > EPSILON) {
-            metrics.aspectViol++;
-            metrics.worstAspectExcess = Math.max(metrics.worstAspectExcess, aspectExcess);
-        }
-        if (sideShort > EPSILON) {
-            metrics.sideViol++;
-            metrics.worstSideShort = Math.max(metrics.worstSideShort, sideShort);
-        }
-        metrics.areaErr += Math.abs(room.w * room.h - module.area);
+        seen.add(path);
+        const children = [];
+        const here = `seed ${seedLabel(seed)} ${path}`;
+        const geometry = measureGeometry(scope, delivery.rooms, here, (room, module) => {
+            const inside = module.inside;
+            if (!inside?.modules?.length) {
+                if (room.inside != null) throw new Error(`${here}: unexpected delivered inside scope for '${room.id}'`);
+                return;
+            }
+            if (!room.inside) throw new Error(`${here}: missing delivered inside scope for '${room.id}'`);
+            // The parser resolves inherited DSL geometry settings. For partial
+            // configs the recursive SA adapter also inherits these two bounds.
+            const config = { ...inside.config, areaMin: inside.config?.areaMin ?? scope.config.areaMin,
+                sideMax: inside.config?.sideMax ?? scope.config.sideMax, canvasW: room.w, canvasH: room.h };
+            children.push({ scope: prepareGeometryScope(inside.modules, config), delivery: room.inside, label: `${here} inside '${room.id}'` });
+        });
+        rows.push({ path, metrics: { ...geometry, ...requiredMetrics(native, stats, here) } });
+        for (const child of children) visit(child.scope, child.delivery, child.label);
     }
-    return metrics;
+    visit(top, root, `seed ${seedLabel(seed)} top`);
+    if (flat.length !== rows.length) throw new Error(`Seed ${seedLabel(seed)}: unexpected native report scopes without delivered rooms`);
+    return rows;
 }
 
-function addMetrics(total, metrics) {
-    total.rooms += metrics.rooms;
-    total.aspectViol += metrics.aspectViol;
-    total.sideViol += metrics.sideViol;
-    total.worstAspectExcess = Math.max(total.worstAspectExcess, metrics.worstAspectExcess);
-    total.worstSideShort = Math.max(total.worstSideShort, metrics.worstSideShort);
-    total.areaErr += metrics.areaErr;
-    total.requiredUnsat += metrics.requiredUnsat;
-    total.requiredTotal += metrics.requiredTotal;
+function formatMetrics(m) {
+    return `rooms=${m.rooms} aspect=${m.aspectViol} worstAspect=${m.worstAspectExcess.toFixed(2)}`
+        + ` side=${m.sideViol} worstSide=${m.worstSideShort.toFixed(1)}cm areaErr=${areaErrorM(m).toFixed(3)}Mcm2`
+        + ` required=${m.requiredUnsat}/${m.requiredTotal} exempt=${m.requiredExempt}`
+        + ` areaMin=${m.areaMinViol} sideMax=${m.sideMaxViol} geometry=${m.geometryViolations} areaTargets=${m.areaTargets}`;
 }
 
-function auditPipelineScopes(modules, config, result, scopePath = "top") {
-    const scopes = [{ path: scopePath, metrics: auditScope(modules, config, result) }];
-    for (const room of result.rooms) {
-        const module = modules.find(candidate => candidate.id === room.id);
-        if (!module?.inside?.modules?.length || !room.inside) {
-            continue;
-        }
-        const innerConfig = {
-            ...module.inside.config,
-            canvasW: room.w,
-            canvasH: room.h,
-        };
-        scopes.push(...auditPipelineScopes(
-            module.inside.modules,
-            innerConfig,
-            room.inside,
-            `${scopePath}/${room.id}`,
-        ));
-    }
-    return scopes;
-}
-
-function formatMetrics(metrics) {
-    return `rooms=${metrics.rooms}`
-        + ` aspect=${metrics.aspectViol} worstAspect=${metrics.worstAspectExcess.toFixed(2)}`
-        + ` side=${metrics.sideViol} worstSide=${metrics.worstSideShort.toFixed(1)}cm`
-        + ` areaErr=${(metrics.areaErr / 1e6).toFixed(3)}Mcm2`
-        + ` required=${metrics.requiredUnsat}/${metrics.requiredTotal}`;
-}
-
-async function withoutOptimizerLogs(run) {
-    const originalLog = console.log;
-    console.log = () => {
-    };
-    try {
-        return await run();
-    } finally {
-        console.log = originalLog;
-    }
-}
-
-async function runSeed(dsl, seed) {
-    const rawParsed = parseDSL(dsl);
-    const raw = await withoutOptimizerLogs(() => wongLiuSimulatedAnnealing(
-        rawParsed.modules,
-        { k: 20, iter: 1, ...rawParsed.config, seed },
-    ));
-    const rawMetrics = auditScope(rawParsed.modules, rawParsed.config, {
-        rooms: raw.layout,
-        unsatisfied: raw.unsatisfied,
-    });
-
-    const shippedParsed = parseDSL(dsl);
-    shippedParsed.config.seed = seed;
-    const shipped = await withoutOptimizerLogs(() => optimizeParsed(shippedParsed));
-    const shippedScopes = auditPipelineScopes(shippedParsed.modules, shippedParsed.config, shipped);
-    const shippedTop = shippedScopes[0].metrics;
-    const shippedInner = emptyMetrics();
-    for (const scope of shippedScopes.slice(1)) {
-        addMetrics(shippedInner, scope.metrics);
-    }
-
-    console.log(`SEED ${seed} RAW ${formatMetrics(rawMetrics)} | SHIPPED ${formatMetrics(shippedTop)}`);
-    for (const scope of shippedScopes.slice(1)) {
-        console.log(`  INNER ${scope.path} ${formatMetrics(scope.metrics)}`);
-    }
-    return { rawMetrics, shippedTop, shippedInner };
-}
-
-async function main() {
-    const seeds = parseSeeds(process.argv.slice(2));
-    const dsl = readDefaultDsl();
-    const rawTotal = emptyMetrics();
-    const shippedTopTotal = emptyMetrics();
-    const shippedInnerTotal = emptyMetrics();
+async function main(args) {
+    const seeds = parseSeedArgs(args, [42, 43, 44]);
+    const { dsl, parsed } = readDefaultExample();
+    if ((parsed.config.algo ?? "sa") !== "sa") throw new Error("The SA pipeline audit requires an SA plan");
+    if (!parsed.modules.length) throw new Error("The default example contains no rooms to audit");
+    const top = prepareGeometryScope(parsed.modules, parsed.config);
+    const { saRequiredStats } = await import("./interest_report.js");
+    const rawTotal = emptyMetrics(), topTotal = emptyMetrics(), innerTotal = emptyMetrics();
     for (const seed of seeds) {
-        const result = await runSeed(dsl, seed);
-        addMetrics(rawTotal, result.rawMetrics);
-        addMetrics(shippedTopTotal, result.shippedTop);
-        addMetrics(shippedInnerTotal, result.shippedInner);
+        const input = parseDSL(dsl);
+        const label = `SEED ${seedLabel(seed)}`;
+        const raw = await withoutSolverLogs(() => wongLiuSimulatedAnnealing(input.modules, { k: 20, iter: 1, ...input.config, seed }));
+        const rawMetrics = { ...measureGeometry(top, raw.layout, `${label} raw`), ...requiredMetrics(raw.ruleScores, saRequiredStats, `${label} raw`) };
+        const shippedInput = parseDSL(dsl);
+        shippedInput.config.seed = seed;
+        const shipped = await withoutSolverLogs(() => optimizeParsed(shippedInput));
+        const [outer, ...inner] = auditPipelineScopes(top, shipped, saRequiredStats, seed);
+        console.log(`${label} RAW ${formatMetrics(rawMetrics)} | SHIPPED ${formatMetrics(outer.metrics)}`);
+        addMetrics(rawTotal, rawMetrics);
+        addMetrics(topTotal, outer.metrics);
+        for (const { path, metrics } of inner) {
+            addMetrics(innerTotal, metrics);
+            console.log(`  INNER ${path} ${formatMetrics(metrics)}`);
+        }
     }
-    console.log(`AGG RAW ${formatMetrics(rawTotal)} | SHIPPED ${formatMetrics(shippedTopTotal)}`);
-    console.log(`AGG SHIPPED_INNER ${formatMetrics(shippedInnerTotal)}`);
+    console.log(`AGG RAW ${formatMetrics(rawTotal)} | SHIPPED ${formatMetrics(topTotal)}`);
+    console.log(`AGG SHIPPED_INNER ${formatMetrics(innerTotal)}`);
 }
 
-main().catch(error => {
-    console.error(error);
-    process.exitCode = 1;
-});
+module.exports = { auditPipelineScopes };
+if (require.main === module) main(process.argv.slice(2)).catch(error => { console.error(error.message); process.exitCode = 1; });

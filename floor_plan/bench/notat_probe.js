@@ -1,135 +1,123 @@
-// Per-attempt required-rule probe for the CURRENT default DSL in index.html.
-// Reports, for every retry attempt of every seed: cost, unsatisfied required rules,
-// whether the repair phase ran, and the geometry/penalty of `parents not at south`.
+// Report every required retry attempt on the default DSL from index.html.
 // Usage: bun bench/notat_probe.js [k] [seed...]      (defaults k=20, seeds 42 43 44)
-const fs = require("fs");
-const path = require("path");
-const os = require("os");
+const { parseDefaultExampleHtml, readDefaultExample } = require("../default_example_cli.js");
+const { parseDSL } = require("../parser.js");
+const { parseEffortAndSeeds, seedLabel, checkedCost, meanCosts, withoutSolverLogs } = require("./sa_bench.js");
+const {
+    DEFAULT_REQUIRED_RETRIES, requiredAttemptConfig, wongLiuSimulatedAnnealing, _selectRequiredBest, deliveredWallClearance,
+} = require("../sa_optimized.js");
 
-const ROOT = path.join(__dirname, "..");
-const SCRATCH = process.env.PROBE_SCRATCH || path.join(os.tmpdir(), "notat_probe");
-fs.mkdirSync(SCRATCH, { recursive: true });
-
-// Re-export the optimizer's internals (penalty fns + PENALTIES) from a fresh copy so
-// the probe can never drift from sa_optimized.js.
-const EXTRA_EXPORTS = "\nmodule.exports.PENALTIES = PENALTIES;"
-    + "\nmodule.exports.penaltyNotAt = penaltyNotAt;"
-    + "\nmodule.exports.penaltyAt = penaltyAt;"
-    + "\nmodule.exports.penaltyFar = penaltyFar;"
-    + "\nmodule.exports.penaltyConnect = penaltyConnect;\n";
-
-const exportedPath = path.join(SCRATCH, "lo_exported.js");
-fs.writeFileSync(exportedPath, fs.readFileSync(path.join(ROOT, "sa_optimized.js"), "utf8") + EXTRA_EXPORTS);
-
-const { parseDSL } = require(path.join(ROOT, "parser.js"));
-const LO = require(exportedPath);
-
-const k = parseInt(process.argv[2] || "20", 10);
-const seeds = (process.argv.slice(3).length ? process.argv.slice(3) : ["42", "43", "44"]).map(Number);
-
-const html = fs.readFileSync(path.join(ROOT, "index.html"), "utf8");
-const dsl = html.match(/<textarea[^>]*>([\s\S]*?)<\/textarea>/)[1];
-const { config, modules } = parseDSL(dsl);
-const modulesMap = Object.fromEntries(modules.map(m => [m.id, m]));
-
-const MAX_RETRIES = config.requiredMaxRetries ?? 10;
-const origLog = console.log;
-
-function notAtDetail(layout) {
-    const mod = modulesMap["parents"];
-    const rule = mod?.rules?.find(r => r.type === "not_at");
-    const room = layout.find(r => r.id === "parents");
-    if (!rule || !room) {
-        return null;
+function targetRuleId(modules) {
+    const moduleIndex = modules.findIndex(module => module.id === "parents");
+    const rules = modules[moduleIndex]?.rules ?? [];
+    const matches = rules.filter(rule => {
+        if (rule.type !== "not_at" || !rule.required || rule.subjectAny) return false;
+        return Array.isArray(rule.dir)
+            ? rule.dir.length > 0 && rule.dir.every(dir => dir === "south")
+            : rule.dir === "south";
+    });
+    if (matches.length !== 1) {
+        throw new Error(`Expected one required 'parents not at south' rule, found ${matches.length}`);
     }
-    const gW = layout.reduce((m, r) => Math.max(m, r.x + r.w), 0);
-    const gH = layout.reduce((m, r) => Math.max(m, r.y + r.h), 0);
-    const canvasDiagSq = gW * gW + gH * gH;
-    return {
-        dSouth: +(gH - (room.y + room.h)).toFixed(1),
-        targetDepth: mod.sideMin || LO.PENALTIES.DEFAULT_SIDE_MIN,
-        penalty: Math.round(LO.penaltyNotAt(room, rule, mod, gW, gH, 1, canvasDiagSq, 1)),
-        atPenalty: Math.round(mod.rules.filter(r => r.type === "at")
-            .reduce((s, r) => s + LO.penaltyAt(room, r, gW, gH, 1, Math.sqrt(canvasDiagSq), 1), 0)),
-        farPenalty: Math.round(mod.rules.filter(r => r.type === "far")
-            .reduce((s, r) => s + LO.penaltyFar(room, r, Math.sqrt(canvasDiagSq), 1, 1), 0)),
-    };
+    // Scored ordinary rules carry their parsed module and rule indices.
+    return `rule:${moduleIndex}:${rules.indexOf(matches[0])}`;
 }
 
-(async () => {
-    const summary = [];
+function copyFailures(failures) {
+    // The native selector counts distinct protected pairs, including symbol IDs.
+    // Keep only the identifiers and flags it uses, independently of later attempts.
+    const pairId = id => typeof id === "symbol" ? id : String(id);
+    return failures.map(({ roomId, type, connectFarConflict, failedConnectFarPairs }) => ({
+        roomId: String(roomId), type: String(type), connectFarConflict: Boolean(connectFarConflict),
+        failedConnectFarPairs: failedConnectFarPairs ? Array.from(failedConnectFarPairs, ([a, b]) => [pairId(a), pairId(b)]) : null,
+    }));
+}
+
+function failureLabels(unsatisfied) {
+    return unsatisfied.map(failure => `${failure.roomId}.${failure.type}`);
+}
+
+async function runProbe(args, {
+    readHtml = null,
+    solve = wongLiuSimulatedAnnealing,
+    writeLine = console.log,
+} = {}) {
+    const { k = 20, seeds } = parseEffortAndSeeds(args);
+    const { dsl, parsed: { config, modules } } = readHtml ? parseDefaultExampleHtml(readHtml()) : readDefaultExample();
+    const ruleId = targetRuleId(modules);
+    const maxRetries = config.requiredMaxRetries ?? DEFAULT_REQUIRED_RETRIES;
+    let totalNotAtUnsat = 0;
+    let totalAnyUnsat = 0;
+    let totalAttempts = 0;
+    const keptCosts = [];
     for (const seed of seeds) {
         const rows = [];
-        for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
-            const attemptSeed = attempt === 0 ? seed : seed + attempt * 0x17A4B3C1;
-            console.log = () => {
-            };
-            const result = await LO._runSingleSA(modules, { ...config, k, seed: attemptSeed });
-            console.log = origLog;
-            const unsat = LO.checkRequiredSatisfied(result.layout, modulesMap);
+        for (let attempt = 0; attempt <= maxRetries; attempt++) {
+            const input = parseDSL(dsl);
+            const attemptBase = { ...input.config, k, seed, requiredMaxRetries: 0, disableWorkers: true };
+            const { cost, unsatisfied, repairAttempted, geometryViolations, parentFrontageShortfall, layout, ruleScores } =
+                await solve(input.modules, requiredAttemptConfig(attemptBase, attempt));
+            const label = `seed ${seedLabel(seed)}, attempt ${attempt}`;
+            checkedCost(cost, label);
+            if (!Array.isArray(unsatisfied)) throw new Error(`Missing required verdicts on ${label}`);
+            const room = layout.find(room => room.id === "parents");
+            const score = ruleScores.rules.find(rule => rule.id === ruleId);
+            if (!room || typeof score?.satisfied !== "boolean") {
+                throw new Error(`Missing delivered room or report for 'parents not at south' on ${label}`);
+            }
+            const southClearance = deliveredWallClearance(layout, room, "south");
+            if (typeof southClearance !== "number" || !Number.isFinite(southClearance)) throw new Error(`Invalid south clearance on ${label}`);
             rows.push({
-                attempt,
-                cost: result.cost,
-                unsat: unsat.map(u => `${u.roomId}.${u.type}`),
-                repaired: !!result.repairAttempted,
-                notAt: notAtDetail(result.layout),
+                result: { attempt, cost, repairAttempted, geometryViolations, parentFrontageShortfall },
+                unsatisfied: copyFailures(unsatisfied),
+                southSatisfied: score.satisfied,
+                southClearance,
+                southPenalty: score.penalty,
             });
         }
 
-        // mirror _selectRequiredBest: lexicographic (unsat, cost) best over attempts,
-        // stopping SATISFIED_LOOKAHEAD=3 attempts after the first naturally-satisfied one
-        let kept = null;
-        let satisfiedAt = -1;
-        for (let i = 0; i < rows.length; i++) {
-            const r = rows[i];
-            if (!kept || r.unsat.length < kept.unsat.length
-                || (r.unsat.length === kept.unsat.length && r.cost < kept.cost)) {
-                kept = r;
-            }
-            if (satisfiedAt < 0 && r.unsat.length === 0 && !r.repaired) {
-                satisfiedAt = i;
-            }
-            if (satisfiedAt >= 0 && i >= satisfiedAt + 3) {
-                break;
-            }
-        }
+        const kept = _selectRequiredBest(rows);
+        const notAtUnsatAttempts = rows.filter(row => !row.southSatisfied).length;
+        const anyUnsatAttempts = rows.filter(row => row.unsatisfied.length > 0).length;
+        const naturallySatisfied = rows.filter(row => !row.unsatisfied.length && !row.result.repairAttempted && !row.result.parentFrontageShortfall).length;
+        const firstNotAtOkAttempt = rows.findIndex(row => row.southSatisfied);
 
-        const notAtUnsat = rows.filter(r => r.unsat.includes("parents.not_at")).length;
-        const anyUnsat = rows.filter(r => r.unsat.length > 0).length;
-        const firstNotAtOk = rows.findIndex(r => !r.unsat.includes("parents.not_at"));
-        const satisfied = rows.filter(r => r.unsat.length === 0);
-
-        console.log(`\n### seed ${seed}  k=${k}`);
-        for (const r of rows) {
-            console.log(`  attempt ${String(r.attempt).padStart(2)}`
-                + `  cost=${Math.round(r.cost).toLocaleString().padStart(12)}`
-                + `  unsat=${r.unsat.length}${r.repaired ? " (rep)" : "     "}`
-                + `  dS=${String(r.notAt?.dSouth ?? "-").padStart(7)}`
-                + `  notAtPen=${String((r.notAt?.penalty ?? 0).toLocaleString()).padStart(11)}`
-                + `  ${r.unsat.join(",")}`);
+        writeLine(`\n### seed ${seedLabel(seed)}  k=${k}`);
+        for (const { result, unsatisfied, southClearance, southPenalty } of rows) {
+            writeLine(`  attempt ${String(result.attempt).padStart(2)}`
+                + `  cost=${Math.round(result.cost).toLocaleString().padStart(12)}`
+                + `  unsat=${unsatisfied.length}${result.repairAttempted ? " (rep)" : "     "}`
+                + `  dS=${String(Number(southClearance.toFixed(1))).padStart(7)}`
+                + `  notAtPen=${Math.round(southPenalty).toLocaleString().padStart(11)}`
+                + `  ${failureLabels(unsatisfied).join(",")}`);
         }
-        const row = {
+        writeLine(`  PROBE ${JSON.stringify({
             seed, k,
-            kept: Math.round(kept.cost), keptAttempt: kept.attempt, keptUnsat: kept.unsat,
-            notAtUnsatAttempts: notAtUnsat, anyUnsatAttempts: anyUnsat, attempts: rows.length,
-            firstNotAtOkAttempt: firstNotAtOk,
-            naturallySatisfied: satisfied.length,
-        };
-        summary.push(row);
-        console.log(`  PROBE ${JSON.stringify(row)}`);
+            kept: Math.round(kept.cost), keptAttempt: kept.attempt, keptUnsat: failureLabels(kept.unsatisfied),
+            notAtUnsatAttempts, anyUnsatAttempts, attempts: rows.length,
+            firstNotAtOkAttempt, naturallySatisfied,
+        })}`);
+        totalNotAtUnsat += notAtUnsatAttempts;
+        totalAnyUnsat += anyUnsatAttempts;
+        totalAttempts += rows.length;
+        keptCosts.push(kept.cost);
     }
 
-    const tot = summary.reduce((a, s) => ({
-        notAt: a.notAt + s.notAtUnsatAttempts,
-        any: a.any + s.anyUnsatAttempts,
-        att: a.att + s.attempts,
-        cost: a.cost + s.kept,
-    }), { notAt: 0, any: 0, att: 0, cost: 0 });
-    console.log(`\nAGGREGATE ${JSON.stringify({
+    writeLine(`\nAGGREGATE ${JSON.stringify({
         k,
-        seeds: seeds.join("/"),
-        notAtUnsat: `${tot.notAt}/${tot.att}`,
-        anyUnsat: `${tot.any}/${tot.att}`,
-        avgKeptCost: Math.round(tot.cost / summary.length),
+        seeds: seeds.map(seedLabel).join("/"),
+        notAtUnsat: `${totalNotAtUnsat}/${totalAttempts}`,
+        anyUnsat: `${totalAnyUnsat}/${totalAttempts}`,
+        avgKeptCost: Math.round(meanCosts(keptCosts)),
     })}`);
-})();
+}
+
+if (require.main === module) {
+    const writeLine = console.log;
+    withoutSolverLogs(() => runProbe(process.argv.slice(2), { writeLine }), true).catch(error => {
+        console.error(error.message);
+        process.exitCode = 1;
+    });
+}
+
+module.exports = { runProbe };

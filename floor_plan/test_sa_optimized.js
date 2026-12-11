@@ -1,3 +1,4 @@
+const finishTest = require("./scripts/test-completion.cjs");
 const fs = require("fs");
 const path = require("path");
 
@@ -119,12 +120,6 @@ async function runFloorPlan(dsl) {
         seed = parseInt(seedMatch[1]);
     }
 
-    // Fix for 1-room plans (sa_optimized.js requires >= 2)
-    const originalCount = modules.length;
-    if (modules.length === 1) {
-        modules.push({ id: "_dummy", area: 1, w: 1, h: 1, rules: [] });
-    }
-
     const result = await wongLiuSimulatedAnnealing(modules, {
         ...config,
         seed: seed,
@@ -135,7 +130,7 @@ async function runFloorPlan(dsl) {
     });
 
     return {
-        rooms: result.layout.filter(r => r.id !== "_dummy").map(r => ({ ...r, name: r.id })),
+        rooms: result.layout.map(r => ({ ...r, name: r.id })),
         score: result.cost,
         breakdown: {},
     };
@@ -1058,8 +1053,7 @@ async function runFloorPlan(dsl) {
     // =====================================================================
     console.log("\n=== Test GM1: applyGuidedMove — connect pair moves closer ===");
     {
-        // ['A','X','V','Y','H','Z','B','V','W','V'] is a valid NPE
-        const npe = ["A", "X", "V", "Y", "H", "Z", "B", "V", "W", "V"];
+        const npe = ["A", "X", "V", "Y", "H", "Z", "B", "V", "W", "V", "H"];
         const ruleIdx = buildRuleIndex([
             { id: "A", rules: [{ type: "connect", target: ["B"] }] },
             { id: "B", rules: [] }, { id: "X", rules: [] },
@@ -1105,7 +1099,7 @@ async function runFloorPlan(dsl) {
     // =====================================================================
     console.log("\n=== Test GM3: applyGuidedMove — determinism ===");
     {
-        const npe = ["A", "X", "V", "Y", "H", "Z", "B", "V", "W", "V"];
+        const npe = ["A", "X", "V", "Y", "H", "Z", "B", "V", "W", "V", "H"];
         const ruleIdx = buildRuleIndex([
             { id: "A", rules: [{ type: "connect", target: ["B"] }] },
             { id: "B", rules: [] }, { id: "X", rules: [] },
@@ -1613,8 +1607,9 @@ async function runFloorPlan(dsl) {
             },
         ];
         const workerConfig = { seed: 7, canvasW: 200, canvasH: 200, k: 2, iter: 1 };
-        const sequential = await wongLiuSimulatedAnnealing(innerModules, workerConfig, undefined, [phantom]);
-        const parallel = await wongLiuSimulatedAnnealing(innerModules, {
+        const productionSolver = require("./sa_optimized.js").wongLiuSimulatedAnnealing;
+        const sequential = await productionSolver(innerModules, workerConfig, undefined, [phantom]);
+        const parallel = await productionSolver(innerModules, {
             ...workerConfig,
             forceWorkers: true,
         }, undefined, [phantom]);
@@ -2248,7 +2243,7 @@ async function runFloorPlan(dsl) {
         // Every enumerated candidate must remain a valid NPE and preserve operands.
         const offending = collectOffendingIds([{ roomId: "A", type: "connect", target: ["C"] }]);
         assert(offending.has("A") && offending.has("C"), "REPAIR offending set includes room and target");
-        const cands = offendingOperandSwaps(startNpe, offending).concat(offendingM3Swaps(startNpe, offending));
+        const cands = [...offendingOperandSwaps(startNpe, offending), ...offendingM3Swaps(startNpe, offending)];
         assert(cands.length > 0, "REPAIR generates candidate moves");
         const startSorted = [...startNpe].sort().join(",");
         let allValid = true;
@@ -2258,13 +2253,13 @@ async function runFloorPlan(dsl) {
             }
         }
         assert(allValid, "REPAIR every candidate is a valid NPE");
-        const swapsPreserveOperands = offendingOperandSwaps(startNpe, offending)
+        const swapsPreserveOperands = [...offendingOperandSwaps(startNpe, offending)]
             .every(c => [...c].sort().join(",") === startSorted);
         assert(swapsPreserveOperands, "REPAIR operand swaps preserve the operand multiset");
 
         // M3 swaps change nesting; ensure the generator emits candidates and they stay valid.
         const m3Npe = ["A", "B", "V", "C", "H", "D", "V"];
-        const m3Cands = offendingM3Swaps(m3Npe, new Set(["C"]));
+        const m3Cands = [...offendingM3Swaps(m3Npe, new Set(["C"]))];
         assert(m3Cands.length > 0, "REPAIR M3 generator emits candidates");
         assert(m3Cands.every(isValidNPE), "REPAIR every M3 candidate is a valid NPE");
 
@@ -2285,11 +2280,13 @@ async function runFloorPlan(dsl) {
     console.log(`\n${"=".repeat(60)}`);
     console.log(`RESULTS: ${passed} passed, ${failed} failed out of ${passed + failed}`);
     if (failures.length > 0) {
+        process.exitCode = 1;
         console.log("\nFailed assertions:");
         for (const f of failures) {
             console.log(`  - ${f}`);
         }
     }
     console.log("=".repeat(60));
+    finishTest();
 
 })();

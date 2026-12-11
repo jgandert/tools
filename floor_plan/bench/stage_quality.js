@@ -1,125 +1,190 @@
-// Read-only per-stage quality report for grid optimizer runs.
+// Per-stage quality of the stream delivered by the public grid optimizer.
 // Usage: bun bench/stage_quality.js [--dsl <file>] [--thorough] [seed...]
-import { readFileSync } from "fs";
+import { readFileSync } from "node:fs";
 import { parseDSL } from "../parser.js";
 import { optimizeGrid } from "../grid_optimizer.js";
-import { GridGeom, computeMetrics } from "./interest_report.js";
+import { bindGridRooms, buildInterestModel, createStageMetrics, GridGeom } from "./interest_report.js";
+import { parseSeedArgs } from "./seed_args.js";
 
-const argv = process.argv.slice(2);
-let dslPath = new URL("./user.dsl", import.meta.url);
-let thorough = false;
-const seeds = [];
-for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === "--dsl") dslPath = argv[++i];
-    else if (argv[i] === "--thorough") thorough = true;
-    else if (!Number.isNaN(Number(argv[i]))) seeds.push(Number(argv[i]));
-}
-if (!seeds.length) seeds.push(...Array.from({ length: 10 }, (_, i) => i + 1));
+const earlyStages = ["growth", "repair", "rectify"];
+const countFields = ["aspectViol", "aspectTotal", "sideViol", "sideTotal", "enclosedSat", "enclosedTotal", "farSat", "farTotal"];
+const fmt = (value, digits = 2) => Number.isFinite(value) ? value.toFixed(digits) : "n/a";
 
-const dslText = readFileSync(dslPath, "utf8");
-const stageResults = new Map();
-
-function stageMetrics(state, activeIdxs) {
-    const metrics = computeMetrics(new GridGeom(state, activeIdxs), {
-        total: 0,
-        satisfied: 0,
-        unsatisfiedList: [],
-    });
-    return {
-        area: metrics.area.rooms.map(room => room.dev),
-        bloat: metrics.area.hallways.map(room => room.bloat),
-        aspectViol: metrics.aspect.filter(room => room.violated).length,
-        aspectTotal: metrics.aspect.length,
-        sideViol: metrics.sideMin.filter(room => room.violated).length,
-        sideTotal: metrics.sideMin.length,
-        enclosedSat: metrics.soft.enclosed.filter(rule => rule.satisfied).length,
-        enclosedTotal: metrics.soft.enclosed.length,
-        farSat: metrics.soft.far.filter(rule => rule.satisfied).length,
-        farTotal: metrics.soft.far.length,
-        advisoryGeometry: metrics.advisoryGeometry,
-    };
-}
-
-for (const seed of seeds) {
-    const parsed = parseDSL(dslText);
-    const byAttempt = new Map();
-    const stages = new Map();
-    const opts = {
-        seed,
-        stageHook(stage, attempt, state, activeIdxs) {
-            const metrics = stageMetrics(state, activeIdxs);
-            if (["growth", "repair", "rectify"].includes(stage)) {
-                if (!byAttempt.has(attempt)) byAttempt.set(attempt, new Map());
-                byAttempt.get(attempt).set(stage, metrics);
-                return;
+function captureStream(parsed, model, seed, settings, measure, solve) {
+    const candidates = new Map(), stages = new Map();
+    const result = solve(parsed, { ...settings, seed, stageHook(stage, attempt, state, _active, parentIndex) {
+        if (earlyStages.includes(stage)) {
+            if (!candidates.has(attempt)) candidates.set(attempt, new Map());
+            candidates.get(attempt).set(stage, state.cells.slice());
+            return;
+        }
+        if (stage === "coarse-best") {
+            // Width, height, physical scale, and room quotas are still those of
+            // this winning coarse attempt. Subdivision mutates them afterwards.
+            const winning = candidates.get(attempt);
+            for (const early of earlyStages) {
+                const cells = winning?.get(early);
+                if (!cells) throw new Error(`missing ${early} snapshot for coarse attempt ${attempt}`);
+                stages.set(early, measure(new GridGeom(model, { ...state, cells }), false));
             }
-            stages.set(stage, metrics);
-        },
-    };
-    if (thorough) opts.lookahead = 999;
-    const result = optimizeGrid(parsed, opts);
-    if (result.error) throw new Error(`seed ${seed}: ${result.error}`);
-    const winningAttempt = byAttempt.get(result.attempt);
-    for (const stage of ["growth", "repair", "rectify"]) {
-        if (winningAttempt?.has(stage)) stages.set(stage, winningAttempt.get(stage));
+            candidates.clear();
+        }
+        if (parentIndex !== undefined) {
+            const parent = bindGridRooms(model, state.rooms)[parentIndex];
+            if (!parent) throw new Error(`unknown subdivision parent ${parentIndex}`);
+            stage = `inside-${parent.path}`;
+        }
+        stages.set(stage, measure(new GridGeom(model, state), stage === "final"));
+    } });
+    return { result, stages };
+}
+
+export function traceStageRun(parsed, model, seed, settings, measure, solve = optimizeGrid) {
+    // Production computes each stream as the requested seed plus its offset,
+    // including offset zero. This converts a requested -0 to stream +0.
+    const initialStream = seed + 0;
+    let deliveredSeed = initialStream;
+    let trace = captureStream(parsed, model, initialStream, settings, measure, solve);
+    if (trace.result.error || trace.result.unsatisfied.length) {
+        // A hook intentionally disables retries. Let production select among
+        // its streams; a failed initial stream may still be the best delivery.
+        const winner = solve(parsed, { ...settings, seed });
+        if (winner.error) throw new Error(winner.error);
+        deliveredSeed = winner.seed;
+        if (deliveredSeed !== initialStream) trace = captureStream(parsed, model, deliveredSeed, settings, measure, solve);
+        if (trace.result.error || trace.result.attempt !== winner.attempt || trace.result.ascii !== winner.ascii) {
+            throw new Error(`stage replay disagrees with delivered seed ${BigInt(deliveredSeed)}, attempt ${winner.attempt}`);
+        }
     }
-    stageResults.set(seed, stages);
+    if (!trace.stages.has("final")) throw new Error("delivered grid has no final stage observation");
+    return { requestedSeed: seed, deliveredSeed, attempt: trace.result.attempt,
+        unsatisfied: trace.result.unsatisfied.length, stages: trace.stages };
 }
 
-const availableStages = [...stageResults.values().next().value.keys()];
-const refinements = availableStages.filter(stage => stage.startsWith("refine-"))
-    .sort((a, b) => Number(a.slice(7)) - Number(b.slice(7)));
-const laterStages = availableStages.filter(stage => !["growth", "repair", "rectify", "coarse-best", "final"].includes(stage)
-    && !stage.startsWith("refine-"));
-const order = ["growth", "repair", "rectify", "coarse-best", ...refinements, ...laterStages];
-order.push("final");
-
-const fmt = value => Number.isFinite(value) ? value.toFixed(2) : "n/a";
-console.log(`DSL: ${dslPath}`);
-console.log(`Seeds: ${seeds.join(", ")}`);
-console.log("stage          area mean/worst  bloat mean/worst  aspect       side_min     enclosed     far");
-for (const stage of order) {
-    const rows = [...stageResults.values()].map(stages => stages.get(stage)).filter(Boolean);
-    if (!rows.length) continue;
-    const area = rows.flatMap(row => row.area);
-    const bloat = rows.flatMap(row => row.bloat);
-    const sum = (key, suffix) => rows.reduce((total, row) => total + row[`${key}${suffix}`], 0);
-    const mean = values => values.length ? values.reduce((a, b) => a + b, 0) / values.length : NaN;
-    const worst = values => values.length ? Math.max(...values) : NaN;
-    console.log(`${stage.padEnd(14)} ${fmt(mean(area))}/${fmt(worst(area))}`.padEnd(32)
-        + `${fmt(mean(bloat))}/${fmt(worst(bloat))}`.padEnd(19)
-        + `${sum("aspect", "Viol")}/${sum("aspect", "Total")}`.padEnd(13)
-        + `${sum("side", "Viol")}/${sum("side", "Total")}`.padEnd(13)
-        + `${sum("enclosed", "Sat")}/${sum("enclosed", "Total")}`.padEnd(13)
-        + `${sum("far", "Sat")}/${sum("far", "Total")}`);
+function addSamples(summary, values) {
+    for (const value of values) {
+        // Ordinary sums retain observation order. These nonnegative metrics
+        // can have a representable mean even when their sum exceeds MAX_VALUE.
+        if (!summary.scaled && !Number.isFinite(summary.sum + value)) {
+            summary.sum /= Number.MAX_VALUE;
+            summary.scaled = true;
+        }
+        summary.sum += summary.scaled ? value / Number.MAX_VALUE : value;
+        summary.count++;
+        if (summary.worst === null || value > summary.worst) summary.worst = value;
+    }
 }
 
-const finalRows = [...stageResults.entries()].map(([seed, stages]) => ({
-    seed,
-    metrics: stages.get("final"),
-})).filter(row => row.metrics);
-console.log("\nAdvisory geometry infeasibility and final delivery limitations:");
-const intrinsic = finalRows[0]?.metrics.advisoryGeometry.intrinsic || [];
-if (!intrinsic.length) console.log("  Intrinsic DSL exact-area conflicts: none detected.");
-for (const item of intrinsic) {
-    console.log(`  Intrinsic DSL exact-area conflict: ${item.path}; area ${item.area.toFixed(0)}cm², side_min ${item.sideMin.toFixed(1)}cm, ratio_max ${item.ratioMax ? item.ratioMax.toFixed(2) : "none"}; `
-        + `minimum area ${item.minimumArea.toFixed(0)}cm², short by ${item.areaShortfall.toFixed(0)}cm² (${item.squareSideShortfall.toFixed(1)}cm per square side). Blocker: ${item.reason}.`);
+export function summarizeStages(runs) {
+    const totals = new Map();
+    for (const run of runs) {
+        if (!run.stages) continue;
+        for (const [stage, row] of run.stages) {
+            let total = totals.get(stage);
+            if (!total) {
+                const samples = () => ({ sum: 0, count: 0, worst: null, scaled: false });
+                total = { runs: 0, area: samples(), bloat: samples() };
+                for (const key of countFields) total[key] = 0;
+                totals.set(stage, total);
+            }
+            total.runs++;
+            addSamples(total.area, row.area);
+            addSamples(total.bloat, row.bloat);
+            for (const key of countFields) total[key] += row[key];
+        }
+    }
+    const stages = [...totals.keys()];
+    const first = [...earlyStages, "coarse-best"];
+    const last = ["final-polish", "final"];
+    const refinements = stages.filter(s => s.startsWith("refine-")).sort((a, b) => Number(a.slice(7)) - Number(b.slice(7)));
+    const other = stages.filter(s => !first.includes(s) && !s.startsWith("refine-") && !last.includes(s));
+    const order = [...first.filter(s => totals.has(s)), ...refinements, ...other, ...last.filter(s => totals.has(s))];
+    for (const row of totals.values()) {
+        for (const samples of [row.area, row.bloat]) {
+            samples.mean = samples.count ? (samples.sum / samples.count) * (samples.scaled ? Number.MAX_VALUE : 1) : null;
+        }
+    }
+    return { totals, order };
 }
-const delivered = finalRows.flatMap(row => row.metrics.advisoryGeometry.delivered.map(item => ({
-    ...item,
-    seed: row.seed,
-})));
-if (!delivered.length) console.log("  Final delivered-layout side_min limitations: none.");
-const deliveredByPath = new Map();
-for (const item of delivered) {
-    if (!deliveredByPath.has(item.path)) deliveredByPath.set(item.path, []);
-    deliveredByPath.get(item.path).push(item);
+
+function printAdvisory(runs, writeLine) {
+    const complete = runs.filter(run => run.stages);
+    if (!complete.length) return;
+    writeLine("\nAdvisory geometry infeasibility and final delivery limitations:");
+    const intrinsic = complete[0].stages.get("final").advisoryGeometry.intrinsic;
+    if (!intrinsic.length) writeLine("  Intrinsic DSL exact-area conflicts: none detected.");
+    for (const item of intrinsic) {
+        writeLine(`  Intrinsic DSL exact-area conflict: ${item.path}; area ${fmt(item.area, 0)}cm², side_min ${fmt(item.sideMin, 1)}cm, ratio_max ${item.ratioMax ? fmt(item.ratioMax) : "none"}; `
+            + `minimum area ${fmt(item.minimumArea, 0)}cm², short by ${fmt(item.areaShortfall, 0)}cm² (${fmt(item.squareSideShortfall, 1)}cm per square side). Blocker: ${item.reason}.`);
+    }
+    const byPath = new Map();
+    for (const run of complete) {
+        for (const item of run.stages.get("final").advisoryGeometry.delivered) {
+            let group = byPath.get(item.path);
+            if (!group) {
+                group = { count: 0, worst: item, run };
+                byPath.set(item.path, group);
+            }
+            group.count++;
+            if (item.shortfall > group.worst.shortfall) { group.worst = item; group.run = run; }
+        }
+    }
+    if (!byPath.size) writeLine("  Final delivered-layout side_min limitations: none.");
+    for (const [path, { count, worst, run }] of byPath) {
+        const blocker = worst.kind === "delivered-containing-geometry"
+            ? `delivered parent ${worst.parent} min side ${fmt(worst.parentMinSide, 1)}cm is below request` : worst.reason;
+        const area = worst.area === undefined ? "unspecified" : `${fmt(worst.area, 0)}cm²`;
+        writeLine(`  Final delivered limitation: ${path} misses side_min in ${count}/${complete.length} runs; request area ${area}, side_min ${fmt(worst.sideMin, 1)}cm, ratio_max ${worst.ratioMax ? fmt(worst.ratioMax) : "none"}; `
+            + `worst min side ${fmt(worst.minSide, 1)}cm, short by ${fmt(worst.shortfall, 1)}cm (run ${run.ordinal}, requested ${run.label}, delivered ${run.deliveredLabel}, attempt ${run.attempt}). Blocker: ${blocker}.`);
+    }
 }
-for (const [path, items] of deliveredByPath) {
-    const worst = items.reduce((a, b) => b.shortfall > a.shortfall ? b : a);
-    const blocker = worst.kind === "delivered-containing-geometry"
-        ? `delivered parent ${worst.parent} min side ${worst.parentMinSide.toFixed(1)}cm is below request`
-        : "delivered cell allocation; no mathematical infeasibility proven";
-    console.log(`  Final delivered limitation: ${path} misses side_min in ${items.length}/${finalRows.length} seeds; request area ${worst.area.toFixed(0)}cm², side_min ${worst.sideMin.toFixed(1)}cm, ratio_max ${worst.ratioMax ? worst.ratioMax.toFixed(2) : "none"}; `
-        + `worst min side ${worst.minSide.toFixed(1)}cm, short by ${worst.shortfall.toFixed(1)}cm (seed ${worst.seed}). Blocker: ${blocker}.`);
+
+export function runStageQuality(args, {
+    readDsl = path => readFileSync(path, "utf8"), solve = optimizeGrid, writeLine = console.log, writeError = console.error,
+} = {}) {
+    /** @type {string | URL} */
+    let dslPath = new URL("./user.dsl", import.meta.url);
+    const tokens = [], settings = {};
+    for (let i = 0; i < args.length; i++) {
+        if (args[i] === "--thorough") settings.lookahead = 999;
+        else if (args[i] === "--dsl") {
+            if (!args[i + 1] || args[i + 1].startsWith("--")) throw new Error("--dsl requires a file path");
+            dslPath = args[++i];
+        } else tokens.push(args[i]);
+    }
+    const seeds = parseSeedArgs(tokens, Array.from({ length: 10 }, (_, i) => i + 1));
+    const parsed = parseDSL(readDsl(dslPath)), model = buildInterestModel(parsed), measure = createStageMetrics(model);
+    const runs = [];
+    writeLine(`DSL: ${dslPath}`);
+    for (const [index, seed] of seeds.entries()) {
+        const ordinal = index + 1, label = tokens[index] ?? String(seed);
+        try {
+            const run = traceStageRun(parsed, model, seed, settings, measure, solve);
+            const deliveredLabel = Object.is(run.deliveredSeed, seed) ? label : String(BigInt(run.deliveredSeed));
+            runs.push({ ...run, ordinal, label, deliveredLabel });
+            writeLine(`Run ${ordinal}: requested ${label}, delivered ${deliveredLabel}, attempt ${run.attempt}, unsatisfied ${run.unsatisfied}`);
+        } catch (e) {
+            const error = e instanceof Error ? e.message : String(e);
+            runs.push({ ordinal, label, requestedSeed: seed, error });
+            writeError(`Run ${ordinal}: requested ${label}, ERROR ${error}`);
+        }
+    }
+    const summary = summarizeStages(runs);
+    writeLine("stage          runs  area mean/worst  bloat mean/worst  aspect       side_min     enclosed     far");
+    for (const stage of summary.order) {
+        const r = summary.totals.get(stage);
+        writeLine([
+            stage.padEnd(14), `${r.runs}/${runs.length}`.padEnd(5),
+            `${fmt(r.area.mean)}/${fmt(r.area.worst)}`.padEnd(15), `${fmt(r.bloat.mean)}/${fmt(r.bloat.worst)}`.padEnd(17),
+            `${r.aspectViol}/${r.aspectTotal}`.padEnd(12), `${r.sideViol}/${r.sideTotal}`.padEnd(12),
+            `${r.enclosedSat}/${r.enclosedTotal}`.padEnd(12), `${r.farSat}/${r.farTotal}`,
+        ].join(" "));
+    }
+    printAdvisory(runs, writeLine);
+    return { ok: runs.every(run => !!run.stages), runs, summary };
+}
+
+if (import.meta.main) {
+    try { process.exitCode = runStageQuality(process.argv.slice(2)).ok ? 0 : 1; }
+    catch (error) { console.error(error.message); process.exitCode = 1; }
 }

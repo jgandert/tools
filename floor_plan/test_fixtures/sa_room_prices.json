@@ -1,0 +1,1281 @@
+{
+  "oracle": "Python Fraction, exact binary64 inputs; one ties-to-even conversion for exceptional prices",
+  "cases": [
+    {
+      "label": "weighted overflowing aspect square",
+      "room": {
+        "w": 3.432398830065305e+156,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": 9.332636185032189e-302,
+      "expected": 2.74877906944e+18
+    },
+    {
+      "label": "weighted overflowing aspect square",
+      "room": {
+        "w": 3.432398830065305e+156,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": 1.499696813895631e-241,
+      "expected": 4.417117661945961e+78
+    },
+    {
+      "label": "weighted overflowing aspect square",
+      "room": {
+        "w": 3.432398830065305e+156,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": 2.409919865102884e-181,
+      "expected": 7.098034416949286e+138
+    },
+    {
+      "label": "weighted overflowing aspect square",
+      "room": {
+        "w": 3.7739624248215414e+168,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": 9.332636185032189e-302,
+      "expected": 3.3230699894622897e+42
+    },
+    {
+      "label": "weighted overflowing aspect square",
+      "room": {
+        "w": 3.7739624248215414e+168,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": 1.499696813895631e-241,
+      "expected": 5.339967589802275e+102
+    },
+    {
+      "label": "weighted overflowing aspect square",
+      "room": {
+        "w": 3.7739624248215414e+168,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": 2.409919865102884e-181,
+      "expected": 8.580997075163262e+162
+    },
+    {
+      "label": "weighted overflowing aspect square",
+      "room": {
+        "w": 4.149515568880993e+180,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": 9.332636185032189e-302,
+      "expected": 4.017345110647476e+66
+    },
+    {
+      "label": "weighted overflowing aspect square",
+      "room": {
+        "w": 4.149515568880993e+180,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": 1.499696813895631e-241,
+      "expected": 6.455624695217271e+126
+    },
+    {
+      "label": "weighted overflowing aspect square",
+      "room": {
+        "w": 4.149515568880993e+180,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": 2.409919865102884e-181,
+      "expected": 1.0373788922202482e+187
+    },
+    {
+      "label": "weighted overflowing aspect square",
+      "room": {
+        "w": 4.562440617622195e+192,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": 9.332636185032189e-302,
+      "expected": 4.856672230564323e+90
+    },
+    {
+      "label": "weighted overflowing aspect square",
+      "room": {
+        "w": 4.562440617622195e+192,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": 1.499696813895631e-241,
+      "expected": 7.80437137578998e+150
+    },
+    {
+      "label": "weighted overflowing aspect square",
+      "room": {
+        "w": 4.562440617622195e+192,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": 2.409919865102884e-181,
+      "expected": 1.2541141275282797e+211
+    },
+    {
+      "label": "weighted overflowing aspect square",
+      "room": {
+        "w": 5.016456510113119e+204,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": 9.332636185032189e-302,
+      "expected": 5.871356456934583e+114
+    },
+    {
+      "label": "weighted overflowing aspect square",
+      "room": {
+        "w": 5.016456510113119e+204,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": 1.499696813895631e-241,
+      "expected": 9.434906062053853e+174
+    },
+    {
+      "label": "weighted overflowing aspect square",
+      "room": {
+        "w": 5.016456510113119e+204,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": 2.409919865102884e-181,
+      "expected": 1.516130949512411e+235
+    },
+    {
+      "label": "weighted overflowing aspect square",
+      "room": {
+        "w": 5.515652263101987e+216,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": 9.332636185032189e-302,
+      "expected": 7.098034416949286e+138
+    },
+    {
+      "label": "weighted overflowing aspect square",
+      "room": {
+        "w": 5.515652263101987e+216,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": 1.499696813895631e-241,
+      "expected": 1.1406101544055488e+199
+    },
+    {
+      "label": "weighted overflowing aspect square",
+      "room": {
+        "w": 5.515652263101987e+216,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": 2.409919865102884e-181,
+      "expected": 1.8328898507823975e+259
+    },
+    {
+      "label": "weighted overflowing aspect square",
+      "room": {
+        "w": 6.064523798049644e+228,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": 9.332636185032189e-302,
+      "expected": 8.580997075163262e+162
+    },
+    {
+      "label": "weighted overflowing aspect square",
+      "room": {
+        "w": 6.064523798049644e+228,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": 1.499696813895631e-241,
+      "expected": 1.3789130657754968e+223
+    },
+    {
+      "label": "weighted overflowing aspect square",
+      "room": {
+        "w": 6.064523798049644e+228,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": 2.409919865102884e-181,
+      "expected": 2.2158278651204453e+283
+    },
+    {
+      "label": "weighted overflowing aspect square",
+      "room": {
+        "w": 6.668014432879854e+240,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": 9.332636185032189e-302,
+      "expected": 1.0373788922202482e+187
+    },
+    {
+      "label": "weighted overflowing aspect square",
+      "room": {
+        "w": 6.668014432879854e+240,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": 1.499696813895631e-241,
+      "expected": 1.6670036082199636e+247
+    },
+    {
+      "label": "weighted overflowing aspect square",
+      "room": {
+        "w": 6.668014432879854e+240,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": 2.409919865102884e-181,
+      "expected": 2.6787715179656683e+307
+    },
+    {
+      "label": "weighted overflowing aspect square",
+      "room": {
+        "w": 7.33155940312959e+252,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": 9.332636185032189e-302,
+      "expected": 1.2541141275282797e+211
+    },
+    {
+      "label": "weighted overflowing aspect square",
+      "room": {
+        "w": 7.33155940312959e+252,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": 1.499696813895631e-241,
+      "expected": 2.0152837033678636e+271
+    },
+    {
+      "label": "weighted overflowing aspect square",
+      "room": {
+        "w": 7.33155940312959e+252,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": 2.409919865102884e-181,
+      "expected": "inf"
+    },
+    {
+      "label": "weighted overflowing aspect square",
+      "room": {
+        "w": 8.061134813471455e+264,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": 9.332636185032189e-302,
+      "expected": 1.516130949512411e+235
+    },
+    {
+      "label": "weighted overflowing aspect square",
+      "room": {
+        "w": 8.061134813471455e+264,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": 1.499696813895631e-241,
+      "expected": 2.4363285028499998e+295
+    },
+    {
+      "label": "weighted overflowing aspect square",
+      "room": {
+        "w": 8.061134813471455e+264,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": 2.409919865102884e-181,
+      "expected": "inf"
+    },
+    {
+      "label": "weighted overflowing aspect square",
+      "room": {
+        "w": 8.863311460481781e+276,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": 9.332636185032189e-302,
+      "expected": 1.8328898507823975e+259
+    },
+    {
+      "label": "weighted overflowing aspect square",
+      "room": {
+        "w": 8.863311460481781e+276,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": 1.499696813895631e-241,
+      "expected": "inf"
+    },
+    {
+      "label": "weighted overflowing aspect square",
+      "room": {
+        "w": 8.863311460481781e+276,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": 2.409919865102884e-181,
+      "expected": "inf"
+    },
+    {
+      "label": "weighted overflowing aspect square",
+      "room": {
+        "w": 9.7453140114e+288,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": 9.332636185032189e-302,
+      "expected": 2.2158278651204453e+283
+    },
+    {
+      "label": "weighted overflowing aspect square",
+      "room": {
+        "w": 9.7453140114e+288,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": 1.499696813895631e-241,
+      "expected": "inf"
+    },
+    {
+      "label": "weighted overflowing aspect square",
+      "room": {
+        "w": 9.7453140114e+288,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": 2.409919865102884e-181,
+      "expected": "inf"
+    },
+    {
+      "label": "weighted overflowing aspect square",
+      "room": {
+        "w": 1.0715086071862673e+301,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": 9.332636185032189e-302,
+      "expected": 2.6787715179656683e+307
+    },
+    {
+      "label": "weighted overflowing aspect square",
+      "room": {
+        "w": 1.0715086071862673e+301,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": 1.499696813895631e-241,
+      "expected": "inf"
+    },
+    {
+      "label": "weighted overflowing aspect square",
+      "room": {
+        "w": 1.0715086071862673e+301,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": 2.409919865102884e-181,
+      "expected": "inf"
+    },
+    {
+      "label": "weighted overflowing area",
+      "room": {
+        "w": 6.668014432879854e+240,
+        "h": 2.5822498780869086e+120
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0,
+        "area": 1.0715086071862673e+301,
+        "ratio": 1
+      },
+      "cwm": 9.332636185032189e-302,
+      "expected": 8.034690221294951e+59
+    },
+    {
+      "label": "weighted overflowing area",
+      "room": {
+        "w": 6.668014432879854e+240,
+        "h": 2.5822498780869086e+120
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0,
+        "area": 1.0715086071862673e+301,
+        "ratio": 1
+      },
+      "cwm": 2.409919865102884e-181,
+      "expected": 2.0747577844404965e+180
+    },
+    {
+      "label": "weighted overflowing area",
+      "room": {
+        "w": 6.668014432879854e+240,
+        "h": 2.5822498780869086e+120
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0,
+        "area": 1.0715086071862673e+301,
+        "ratio": 1
+      },
+      "cwm": 4.909093465297727e-91,
+      "expected": 4.226356249085322e+270
+    },
+    {
+      "label": "weighted overflowing area",
+      "room": {
+        "w": 8.452712498170644e+270,
+        "h": 2.037035976334486e+90
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0,
+        "area": 1.0715086071862673e+301,
+        "ratio": 1
+      },
+      "cwm": 9.332636185032189e-302,
+      "expected": 8.034690221294951e+59
+    },
+    {
+      "label": "weighted overflowing area",
+      "room": {
+        "w": 8.452712498170644e+270,
+        "h": 2.037035976334486e+90
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0,
+        "area": 1.0715086071862673e+301,
+        "ratio": 1
+      },
+      "cwm": 2.409919865102884e-181,
+      "expected": 2.0747577844404965e+180
+    },
+    {
+      "label": "weighted overflowing area",
+      "room": {
+        "w": 8.452712498170644e+270,
+        "h": 2.037035976334486e+90
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0,
+        "area": 1.0715086071862673e+301,
+        "ratio": 1
+      },
+      "cwm": 4.909093465297727e-91,
+      "expected": 4.226356249085322e+270
+    },
+    {
+      "label": "weighted overflowing area",
+      "room": {
+        "w": 8.98846567431158e+307,
+        "h": 2.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0,
+        "area": 1.0715086071862673e+301,
+        "ratio": 1
+      },
+      "cwm": 9.332636185032189e-302,
+      "expected": 8388607.5
+    },
+    {
+      "label": "weighted overflowing area",
+      "room": {
+        "w": 8.98846567431158e+307,
+        "h": 2.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0,
+        "area": 1.0715086071862673e+301,
+        "ratio": 1
+      },
+      "cwm": 2.409919865102884e-181,
+      "expected": 2.1661480694193927e+127
+    },
+    {
+      "label": "weighted overflowing area",
+      "room": {
+        "w": 8.98846567431158e+307,
+        "h": 2.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0,
+        "area": 1.0715086071862673e+301,
+        "ratio": 1
+      },
+      "cwm": 4.909093465297727e-91,
+      "expected": 4.412521547474795e+217
+    },
+    {
+      "label": "weighted overflowing area",
+      "room": {
+        "w": 4.149515568880993e+180,
+        "h": 4.149515568880993e+180
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0,
+        "area": 1.0715086071862673e+301,
+        "ratio": 1
+      },
+      "cwm": 9.332636185032189e-302,
+      "expected": 8.034690221294951e+59
+    },
+    {
+      "label": "weighted overflowing area",
+      "room": {
+        "w": 4.149515568880993e+180,
+        "h": 4.149515568880993e+180
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0,
+        "area": 1.0715086071862673e+301,
+        "ratio": 1
+      },
+      "cwm": 2.409919865102884e-181,
+      "expected": 2.0747577844404965e+180
+    },
+    {
+      "label": "weighted overflowing area",
+      "room": {
+        "w": 4.149515568880993e+180,
+        "h": 4.149515568880993e+180
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0,
+        "area": 1.0715086071862673e+301,
+        "ratio": 1
+      },
+      "cwm": 4.909093465297727e-91,
+      "expected": 4.226356249085322e+270
+    },
+    {
+      "label": "weighted subnormal area difference",
+      "room": {
+        "w": 1.499696813895631e-241,
+        "h": 3.8725919148493183e-121
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0,
+        "area": 5e-324,
+        "ratio": 1
+      },
+      "cwm": 3.273390607896142e+150,
+      "expected": 8.08634922390439e-174
+    },
+    {
+      "label": "weighted subnormal area difference",
+      "room": {
+        "w": 1.499696813895631e-241,
+        "h": 3.8725919148493183e-121
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0,
+        "area": 5e-324,
+        "ratio": 1
+      },
+      "cwm": 1.0715086071862673e+301,
+      "expected": 2.6469779601696886e-23
+    },
+    {
+      "label": "weighted subnormal area difference",
+      "room": {
+        "w": 9.332636185032189e-302,
+        "h": 6.223015277861142e-61
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0,
+        "area": 5e-324,
+        "ratio": 1
+      },
+      "cwm": 3.273390607896142e+150,
+      "expected": 8.08634922390439e-174
+    },
+    {
+      "label": "weighted subnormal area difference",
+      "room": {
+        "w": 9.332636185032189e-302,
+        "h": 6.223015277861142e-61
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0,
+        "area": 5e-324,
+        "ratio": 1
+      },
+      "cwm": 1.0715086071862673e+301,
+      "expected": 2.6469779601696886e-23
+    },
+    {
+      "label": "weighted subnormal area difference",
+      "room": {
+        "w": 5e-324,
+        "h": 0.5
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0,
+        "area": 5e-324,
+        "ratio": 1
+      },
+      "cwm": 3.273390607896142e+150,
+      "expected": 4.043174611952195e-174
+    },
+    {
+      "label": "weighted subnormal area difference",
+      "room": {
+        "w": 5e-324,
+        "h": 0.5
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0,
+        "area": 5e-324,
+        "ratio": 1
+      },
+      "cwm": 1.0715086071862673e+301,
+      "expected": 1.3234889800848443e-23
+    },
+    {
+      "label": "weighted subnormal area difference",
+      "room": {
+        "w": 2.409919865102884e-181,
+        "h": 2.409919865102884e-181
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0,
+        "area": 5e-324,
+        "ratio": 1
+      },
+      "cwm": 3.273390607896142e+150,
+      "expected": 8.08634922390439e-174
+    },
+    {
+      "label": "weighted subnormal area difference",
+      "room": {
+        "w": 2.409919865102884e-181,
+        "h": 2.409919865102884e-181
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0,
+        "area": 5e-324,
+        "ratio": 1
+      },
+      "cwm": 1.0715086071862673e+301,
+      "expected": 2.6469779601696886e-23
+    },
+    {
+      "label": "half-minimum area scale",
+      "room": {
+        "w": 2.2250738585072014e-308,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0,
+        "area": 2.225073858507201e-308,
+        "ratio": 1
+      },
+      "cwm": 1e+308,
+      "expected": 2.4703282292062327e-16
+    },
+    {
+      "label": "finite aspect price despite overflow",
+      "room": {
+        "w": 1e+160,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": 1e-310,
+      "expected": 2.4999999999999924e+16
+    },
+    {
+      "label": "finite aspect price despite much larger overflow",
+      "room": {
+        "w": 1e+200,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": 1e-200,
+      "expected": 2.4999999999999997e+206
+    },
+    {
+      "label": "minimum multiplier restores positive normal price",
+      "room": {
+        "w": 1e+160,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": 5e-324,
+      "expected": 1235.1641146031163
+    },
+    {
+      "label": "true overflowing aspect",
+      "room": {
+        "w": 1.0715086071862673e+301,
+        "h": 9.332636185032189e-302
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": 5e-324,
+      "expected": "inf"
+    },
+    {
+      "label": "finite area residual after overflowing product",
+      "room": {
+        "w": 1e+308,
+        "h": 2.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0,
+        "area": 1e+308,
+        "ratio": 1
+      },
+      "cwm": 1.0,
+      "expected": 5e+307
+    },
+    {
+      "label": "combined area and side terms",
+      "room": {
+        "w": 2e+307,
+        "h": 2e+307
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 1e+308,
+        "area": 1e+308,
+        "ratio": 1
+      },
+      "cwm": 5e-324,
+      "expected": 9.881312916824931e+290
+    },
+    {
+      "label": "combined area and aspect terms",
+      "room": {
+        "w": 1e+308,
+        "h": 2.0
+      },
+      "module": {
+        "ratioMax": 1e+307,
+        "sideMin": 0.0,
+        "area": 1e+308
+      },
+      "cwm": 5e-324,
+      "expected": 1.9762625833649863e+298
+    },
+    {
+      "label": "rounded normal area hides a subnormal residual",
+      "room": {
+        "w": 8.397345134458863e-140,
+        "h": 8.397345134458859e-140
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0,
+        "area": 7.051540530721991e-279,
+        "ratio": 1
+      },
+      "cwm": 8.98846567431158e+307,
+      "expected": 0.015625
+    },
+    {
+      "label": "rounded minimum-normal product hides a half-minimum residual",
+      "room": {
+        "w": 1.4916681462400413e-154,
+        "h": 1.4916681462400412e-154
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0,
+        "area": 2.2250738585072014e-308,
+        "ratio": 1
+      },
+      "cwm": 8.98846567431158e+307,
+      "expected": 1.1102230246251565e-16
+    },
+    {
+      "label": "rounded huge aspect hides an overflowing charge",
+      "room": {
+        "w": 1.0,
+        "h": 9.332636185032187e-302
+      },
+      "module": {
+        "ratioMax": 1.0715086071862676e+301,
+        "sideMin": 0.0
+      },
+      "cwm": 1.0,
+      "expected": "inf"
+    },
+    {
+      "label": "scaled rounded huge aspect retains finite charge",
+      "room": {
+        "w": 1.0,
+        "h": 9.332636185032187e-302
+      },
+      "module": {
+        "ratioMax": 1.0715086071862676e+301,
+        "sideMin": 0.0
+      },
+      "cwm": 4.799029804466019e-240,
+      "expected": 3.3484643974570866e+306
+    },
+    {
+      "label": "weighted side price just below overflow",
+      "room": {
+        "w": 1.0,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 5.0,
+        "ratio": 1
+      },
+      "cwm": 6.241990051605263e+300,
+      "expected": 1.7976931348623157e+308
+    },
+    {
+      "label": "weighted side price just beyond overflow",
+      "room": {
+        "w": 1.0,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 9.0,
+        "ratio": 1
+      },
+      "cwm": 5.3534244089649847e+300,
+      "expected": "inf"
+    },
+    {
+      "label": "weighted area price just below overflow",
+      "room": {
+        "w": 1.490116119384766e-08,
+        "h": 1.4901161193847655e-08
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0,
+        "area": 4.0,
+        "ratio": 1
+      },
+      "cwm": 8.98846567431158e+307,
+      "expected": 1.7976931348623157e+308
+    },
+    {
+      "label": "finite weight restores overflowing exact aspect excess",
+      "room": {
+        "w": 8.84522443317549e+166,
+        "h": 3.0
+      },
+      "module": {
+        "ratioMax": 2.9484081443918292e+166,
+        "sideMin": 0.0
+      },
+      "cwm": 3.8725919148493183e-121,
+      "expected": 7.376916566899542e+187
+    },
+    {
+      "label": "subnormal weighted aspect hidden by rounded equality",
+      "room": {
+        "w": 2.778448436856347e-163,
+        "h": 2.7784484368563462e-163
+      },
+      "module": {
+        "ratioMax": 1.0000000000000002,
+        "sideMin": 0.0
+      },
+      "cwm": 9.785978320356312e-296,
+      "expected": 1.206e-320
+    },
+    {
+      "label": "subnormal weighted area hidden by rounded equality",
+      "room": {
+        "w": 1.0000000000000002,
+        "h": 0.9999999999999998
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0,
+        "area": 1.0,
+        "ratio": 1
+      },
+      "cwm": 1.0261342003245941e-289,
+      "expected": 2.53e-321
+    },
+    {
+      "label": "negative multiplier: weighted overflowing aspect square",
+      "room": {
+        "w": 3.432398830065305e+156,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": -9.332636185032189e-302,
+      "expected": -2.74877906944e+18
+    },
+    {
+      "label": "negative multiplier: weighted overflowing aspect square",
+      "room": {
+        "w": 3.7739624248215414e+168,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": -2.409919865102884e-181,
+      "expected": -8.580997075163262e+162
+    },
+    {
+      "label": "negative multiplier: weighted overflowing aspect square",
+      "room": {
+        "w": 4.562440617622195e+192,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": -1.499696813895631e-241,
+      "expected": -7.80437137578998e+150
+    },
+    {
+      "label": "negative multiplier: weighted overflowing aspect square",
+      "room": {
+        "w": 5.515652263101987e+216,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": -9.332636185032189e-302,
+      "expected": -7.098034416949286e+138
+    },
+    {
+      "label": "negative multiplier: weighted overflowing aspect square",
+      "room": {
+        "w": 6.064523798049644e+228,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": -2.409919865102884e-181,
+      "expected": -2.2158278651204453e+283
+    },
+    {
+      "label": "negative multiplier: weighted overflowing aspect square",
+      "room": {
+        "w": 7.33155940312959e+252,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": -1.499696813895631e-241,
+      "expected": -2.0152837033678636e+271
+    },
+    {
+      "label": "negative multiplier: weighted overflowing aspect square",
+      "room": {
+        "w": 8.863311460481781e+276,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": -9.332636185032189e-302,
+      "expected": -1.8328898507823975e+259
+    },
+    {
+      "label": "negative multiplier: weighted overflowing aspect square",
+      "room": {
+        "w": 9.7453140114e+288,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": -2.409919865102884e-181,
+      "expected": "-inf"
+    },
+    {
+      "label": "negative multiplier: weighted overflowing area",
+      "room": {
+        "w": 6.668014432879854e+240,
+        "h": 2.5822498780869086e+120
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0,
+        "area": 1.0715086071862673e+301,
+        "ratio": 1
+      },
+      "cwm": -2.409919865102884e-181,
+      "expected": -2.0747577844404965e+180
+    },
+    {
+      "label": "negative multiplier: weighted overflowing area",
+      "room": {
+        "w": 8.98846567431158e+307,
+        "h": 2.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0,
+        "area": 1.0715086071862673e+301,
+        "ratio": 1
+      },
+      "cwm": -9.332636185032189e-302,
+      "expected": -8388607.5
+    },
+    {
+      "label": "negative multiplier: weighted overflowing area",
+      "room": {
+        "w": 4.149515568880993e+180,
+        "h": 4.149515568880993e+180
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0,
+        "area": 1.0715086071862673e+301,
+        "ratio": 1
+      },
+      "cwm": -4.909093465297727e-91,
+      "expected": -4.226356249085322e+270
+    },
+    {
+      "label": "negative multiplier: weighted subnormal area difference",
+      "room": {
+        "w": 5e-324,
+        "h": 0.5
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0,
+        "area": 5e-324,
+        "ratio": 1
+      },
+      "cwm": -3.273390607896142e+150,
+      "expected": -4.043174611952195e-174
+    },
+    {
+      "label": "negative multiplier: finite aspect price despite overflow",
+      "room": {
+        "w": 1e+160,
+        "h": 1.0
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 0.0
+      },
+      "cwm": -1e-310,
+      "expected": -2.4999999999999924e+16
+    },
+    {
+      "label": "negative multiplier: combined area and side terms",
+      "room": {
+        "w": 2e+307,
+        "h": 2e+307
+      },
+      "module": {
+        "ratioMax": 3.0,
+        "sideMin": 1e+308,
+        "area": 1e+308,
+        "ratio": 1
+      },
+      "cwm": -5e-324,
+      "expected": -9.881312916824931e+290
+    },
+    {
+      "label": "negative multiplier: scaled rounded huge aspect retains finite charge",
+      "room": {
+        "w": 1.0,
+        "h": 9.332636185032187e-302
+      },
+      "module": {
+        "ratioMax": 1.0715086071862676e+301,
+        "sideMin": 0.0
+      },
+      "cwm": -4.799029804466019e-240,
+      "expected": -3.3484643974570866e+306
+    },
+    {
+      "label": "negative multiplier: subnormal weighted aspect hidden by rounded equality",
+      "room": {
+        "w": 2.778448436856347e-163,
+        "h": 2.7784484368563462e-163
+      },
+      "module": {
+        "ratioMax": 1.0000000000000002,
+        "sideMin": 0.0
+      },
+      "cwm": -9.785978320356312e-296,
+      "expected": -1.206e-320
+    }
+  ]
+}

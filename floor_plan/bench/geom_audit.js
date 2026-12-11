@@ -1,100 +1,39 @@
-// Audits the *delivered* outer layout against the constraints the shape curve
-// was built from: per-room aspect vs effective ratio_max, min side vs effective
-// side_min, and area vs target. Answers "does the post-SA canvas stretch ship
-// geometry the cost curve never offered?".
+// Delivered outer room geometry against native area targets and effective limits.
 // Usage: [LO_PATH=<snapshot>] bun bench/geom_audit.js [k] [seed...]
-const path = require("path");
-const fs = require("fs");
+const { readDefaultExample } = require("../default_example_cli.js");
+const { parseDSL } = require("../parser.js");
+const { parseEffortAndSeeds, seedLabel, checkedCost, hasRequiredRules, checkedFailures, withoutSolverLogs } = require("./sa_bench.js");
+const { prepareGeometryScope, measureGeometry, areaErrorM } = require("./sa_geometry.js");
 
-const ROOT = path.join(__dirname, "..");
-const { wongLiuSimulatedAnnealing } = require(process.env.LO_PATH || path.join(ROOT, "sa_optimized.js"));
-const { parseDSL } = require(path.join(ROOT, "parser.js"));
-
-const k = parseInt(process.argv[2] || "2", 10);
-const seeds = (process.argv.slice(3).length ? process.argv.slice(3) : ["42", "43", "44"]).map(Number);
-
-const text = fs.readFileSync(path.join(ROOT, "index.html"), "utf8");
-const dsl = text.match(/<textarea[^>]*>([\s\S]*?)<\/textarea>/)[1];
-const { config, modules } = parseDSL(dsl);
-
-// Mirrors _runSingleSA's fill-in for rooms without an explicit area.
-function effectiveModules() {
-    const mods = modules.map(m => ({ ...m }));
-    let defined = 0;
-    const undef = [];
-    for (const m of mods) {
-        if (m.area) {
-            defined += m.area;
-        } else if (m.w && m.h) {
-            defined += m.w * m.h;
-        } else {
-            undef.push(m);
-        }
-    }
-    if (undef.length && config.canvasW && config.canvasH) {
-        const per = Math.max(10, config.canvasW * config.canvasH - defined) / undef.length;
-        for (const m of undef) {
-            m.area = per;
-            m.ratioMax = Math.max(m.ratioMax || 0, 6.0);
-        }
-    }
-    return mods;
-}
-
-const origLog = console.log;
-
-(async () => {
-    const agg = [];
+async function main(args) {
+    const { k: override, seeds } = parseEffortAndSeeds(args);
+    const { dsl, parsed } = readDefaultExample();
+    if (!parsed.modules.length) throw new Error("The default example contains no rooms to audit");
+    const solve = require(process.env.LO_PATH || "../sa_optimized.js").wongLiuSimulatedAnnealing;
+    const k = override ?? parsed.config.k ?? 2;
+    const required = hasRequiredRules(parsed.modules);
+    const scope = prepareGeometryScope(parsed.modules, parsed.config);
+    const aggregate = [];
     for (const seed of seeds) {
-        console.log = () => {
-        };
-        const result = await wongLiuSimulatedAnnealing(modules, { k, iter: 1, ...config, seed });
-        console.log = origLog;
-
-        const mods = effectiveModules();
-        const byId = {};
-        for (const m of mods) {
-            byId[m.id] = m;
-        }
-
-        let aspectViol = 0, sideViol = 0, worstAspectExcess = 0, worstSideShort = 0, areaErr = 0;
+        const { modules, config } = parseDSL(dsl);
+        const label = `SEED ${seedLabel(seed)}`;
+        const result = await withoutSolverLogs(() => solve(modules, { iter: 1, ...config, k, seed }));
+        const cost = checkedCost(result.cost, label);
+        const failures = checkedFailures(result, required, label);
         const lines = [];
-        for (const room of result.layout) {
-            const m = byId[room.id];
-            if (!m) {
-                continue;
-            }
-            const aspect = Math.max(room.w / room.h, room.h / room.w);
-            const rMax = m.ratio ? Infinity : (m.ratioMax || config.ratioMax || 3.0);
-            const sideMin = m.sideMin || (!config.sideMinFlexible && config.sideMin) || 0;
-            const side = Math.min(room.w, room.h);
-            const aExcess = aspect - rMax;
-            const sShort = sideMin - side;
-            if (aExcess > 1e-6) {
-                aspectViol++;
-                worstAspectExcess = Math.max(worstAspectExcess, aExcess);
-            }
-            if (sShort > 1e-6) {
-                sideViol++;
-                worstSideShort = Math.max(worstSideShort, sShort);
-            }
-            areaErr += Math.abs(room.w * room.h - m.area);
+        const m = measureGeometry(scope, result.layout, label, (room, module, target, d, area) => {
+            const targetText = target.area === null ? "none" : Math.round(target.area);
             lines.push(`  ${room.id.padEnd(12)} ${room.w.toFixed(0).padStart(5)}x${room.h.toFixed(0).padStart(5)}`
-                + ` aspect=${aspect.toFixed(2)}/${rMax.toFixed(2)}${aExcess > 1e-6 ? " ASPECT!" : ""}`
-                + ` side=${side.toFixed(0)}/${sideMin}${sShort > 1e-6 ? " SIDE!" : ""}`
-                + ` area=${Math.round(room.w * room.h)}/${Math.round(m.area)}`);
-        }
-        console.log(`SEED ${seed} k=${k} cost=${Math.round(result.cost).toLocaleString()}`
-            + ` unsat=${(result.unsatisfied ?? []).length}`);
-        for (const l of lines) {
-            console.log(l);
-        }
-        agg.push({
-            seed, aspectViol, sideViol,
-            worstAspectExcess: +worstAspectExcess.toFixed(2),
-            worstSideShort: +worstSideShort.toFixed(1),
-            areaErrM: +(areaErr / 1e6).toFixed(3),
+                + ` aspect=${d.aspect.toFixed(2)}/${target.ratioMax.toFixed(2)}${d.violatesAspect ? " ASPECT!" : ""}`
+                + ` side=${d.side.toFixed(0)}/${target.sideMin}${d.violatesSideMin ? " SIDE!" : ""}`
+                + ` area=${Math.round(area)}/${targetText}${d.violatesAreaMin ? " AREA_MIN!" : ""}${d.violatesSideMax ? " SIDE_MAX!" : ""}`);
         });
+        console.log(`${label} k=${k} cost=${Math.round(cost).toLocaleString()} unsat=${required ? failures.length : "n/a"}`);
+        for (const line of lines) console.log(line);
+        aggregate.push({ seed, aspectViol: m.aspectViol, sideViol: m.sideViol, areaMinViol: m.areaMinViol, sideMaxViol: m.sideMaxViol,
+            geometryViolations: m.geometryViolations, areaTargets: m.areaTargets,
+            worstAspectExcess: +m.worstAspectExcess.toFixed(2), worstSideShort: +m.worstSideShort.toFixed(1), areaErrM: +areaErrorM(m).toFixed(3) });
     }
-    console.log(`AUDIT_AGG ${JSON.stringify(agg)}`);
-})();
+    console.log(`AUDIT_AGG ${JSON.stringify(aggregate)}`);
+}
+main(process.argv.slice(2)).catch(error => { console.error(error.message); process.exitCode = 1; });

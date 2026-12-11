@@ -1,25 +1,21 @@
-const { parseDSL } = require("./parser.js");
+const { readDefaultExample } = require("./default_example_cli.js");
 const { optimizeParsed } = require("./orchestrator.js");
-const fs = require("fs");
 
-const text = fs.readFileSync("index.html", "utf8");
-const dslMatch = text.match(/<textarea[^>]*>([\s\S]*?)<\/textarea>/);
-if (!dslMatch) {
-    throw new Error("No DSL found");
-}
-const parsed = parseDSL(dslMatch[1]);
-if (parsed.errors.length) {
-    throw new Error(parsed.errors.join("\n"));
-}
-
-(async () => {
-    const result = await optimizeParsed({
-        ...parsed,
-        config: {
-            ...parsed.config,
-            k: 20,
-            iter: 1,
-        },
-    });
+async function main() {
+    const { parsed } = readDefaultExample();
+    const log = console.log;
+    let result;
+    try {
+        console.log = console.error;
+        result = await optimizeParsed(parsed);
+    } finally {
+        console.log = log;
+    }
+    for (const warning of result.warnings) console.warn(warning);
     console.log(JSON.stringify(result.rooms, null, 4));
-})();
+}
+
+main().catch(error => {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+});

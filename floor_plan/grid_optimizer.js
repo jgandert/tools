@@ -1,16 +1,20 @@
 // grid_optimizer.js — coarse-to-fine grid floor plan solver.
+// Keep solver internals private when loaded alongside the SA classic script.
+(function () {
 //
 // Pipeline:
 //   1. quotas        — relative room areas → coarse tile quotas
-//   2. coarse solve  — backtracking seed placement + guided region growth +
-//                      single-cell repair; required rules hold by construction
-//                      or the attempt is retried with a new RNG stream
-//   3. refinement    — subdivide 2×2, greedy boundary-cell flips that improve
-//                      soft cost and provably never break a required rule
+//   2. coarse solve  — seeds, guided growth, repair and rectification; retain
+//                      a shortlist for boundary rebalancing
+//   3. refinement    — subdivide 2×2 and improve boundaries while preserving
+//                      already-satisfied supported required rules
 //   4. inside blocks — recurse into parent regions at final resolution
-//   5. ASCII render  — grid + legend + constraint report
+//   5. final polish  — bounded boundary slides, then delivered rule verdicts
+//   6. ASCII render  — grid + legend + constraint report
 //
-// Rooms are polyomino regions (contiguous cell sets), not rectangles.
+// Rooms default to best-effort rectangles; hallway hubs and explicit free
+// rooms may be polyominoes. Search is best-effort: retry exhaustion can return
+// geometry with remaining required violations, listed in `unsatisfied`.
 // Exact areas are not an objective — only relative quotas.
 
 const REFINE_LEVELS = 2;
@@ -19,11 +23,12 @@ const MAX_ATTEMPTS = 80;
 // Canvas size is ignored (relative areas only): every attempt samples its own
 // coarse grid dims, so the plan's aspect is a search variable, not an input.
 const GRID_DIMS = [[8, 6], [6, 8], [7, 7], [9, 5], [5, 9], [9, 6], [6, 9], [10, 5], [5, 10], [8, 7], [7, 8]];
+const MAX_COARSE_CELLS = GRID_DIMS.reduce((largest, [w, h]) => Math.max(largest, w * h), 0);
 
 // area share each area-less room (hallway) gets, relative to the known sum
 const CIRCULATION_SHARE = 0.07;
 
-// after the first fully-satisfied attempt, keep trying this many more and
+// Inside scopes: after the first fully-satisfied attempt, try this many more and
 // take the (unsat, softCost)-lexicographic best — the first satisfied attempt
 // is often badly balanced (a room sealed near its seed), and attempts are cheap
 const SATISFIED_LOOKAHEAD = 16;
@@ -38,6 +43,7 @@ const REQUIRED_SEED_RETRIES = 4;
 const REQUIRED_SHAPE_SEED_RETRIES = 19;
 const SEED_NODE_BUDGET = 8000;
 const SEED_CANDIDATES_PER_ROOM = 10;
+const MAX_GUARDED_ROUTE_SEARCHES = 9;
 const MAX_OPT_PASSES = 30;
 
 // Growth guidance scores (coarse level, per-cell pick)
@@ -78,16 +84,15 @@ const W_HALL_BLOAT = 8;
 const DEV_EXP = 8;
 const FILL_MIN = 0.7;
 
-// attempt-selection penalty per cm of missing straight hub frontage on a
-// parent room whose inside-children require external hub connects
+// Attempt-selection price per cm of missing straight frontage on the
+// exterior targets named by a parent's children.
 const W_FRONTAGE = 0.05;
 
 // per cm of shortfall against the stricter SUFFICIENT frontage condition
 // (see frontageShortfall). Priced ~8x W_FRONTAGE: a parent short by a couple
 // of hundred cm costs about as much as a whole plan's soft cost (~100-180),
-// so a geometrically unsolvable parent loses to any attempt that is solvable,
-// while staying tradeable instead of vetoing outright — the condition is
-// sufficient, not necessary, and coarse cells quantize it by ~1.4 cwl.
+// favoring space for proportional child stripes. Other partitions can
+// distribute their doors among several sides or several eligible rooms.
 const W_FRONTAGE_REACH = 0.4;
 
 const RECTIFY_PASSES = 4;
@@ -121,11 +126,14 @@ function shuffled(arr, rng) {
 // Rule compilation
 // =============================================================================
 
-function normalizeDirs(dir) {
-    if (dir === undefined) {
-        return [];
+function normalizeDirs(dir, kind) {
+    const dirs = Array.isArray(dir) ? Array.from(dir)
+        : typeof dir === "string" && dir.trim() ? dir.trim().split(/\s+/) : [];
+    if (!dirs.length || dirs.some(value => value !== "edge" && !DIRS.includes(value))) {
+        return null;
     }
-    return Array.isArray(dir) ? dir : String(dir).split(" ");
+    // Avoiding any canvas edge already excludes every named wall.
+    return kind === "not_at" && dirs.includes("edge") ? ["edge"] : [...new Set(dirs)];
 }
 
 const GRID_RULE_KINDS = new Set(["at", "not_at", "enclosed", "connect", "close", "far"]);
@@ -141,55 +149,161 @@ function makeWarningSink(warnings) {
     };
 }
 
+// Each scope yields a child and resumes with that child's original return.
+// Ordinary finite hierarchies use an explicit stack. Repeated live identities
+// may be cycles or later redirects; the small original recursive visitor keeps
+// that branch's native callback, stack-limit and termination behavior.
+function walkInsideScopes(config, modules, visit, recursive) {
+    const rooms = new Set(), scopes = new Set(), lists = new Set();
+    lists.add(modules);
+    function childFrame({ room, inside, config }) {
+        const modules = inside.modules;
+        if (rooms.has(room) || scopes.has(inside) || lists.has(modules)) {
+            return { repeated: true, config, modules };
+        }
+        rooms.add(room);
+        scopes.add(inside);
+        lists.add(modules);
+        return { modules, room, inside, tracked: true, walk: visit(config, modules, visitChild) };
+    }
+    function visitChild(child) {
+        const frame = childFrame(child);
+        return frame.repeated ? recursive(frame.config, frame.modules) : scan(frame);
+    }
+    function release(frame) {
+        if (frame.tracked) {
+            rooms.delete(frame.room);
+            scopes.delete(frame.inside);
+        }
+        lists.delete(frame.modules);
+    }
+    function scan(first) {
+        const frames = [first];
+        let value;
+        try {
+            while (frames.length) {
+                const step = frames[frames.length - 1].walk.next(value);
+                if (step.done) {
+                    release(frames.pop());
+                    value = step.value;
+                } else {
+                    const child = childFrame(step.value);
+                    if (child.repeated) value = recursive(child.config, child.modules);
+                    else {
+                        frames.push(child);
+                        value = undefined;
+                    }
+                }
+            }
+        } catch (error) {
+            // Remove the frame before any call: even stack exhaustion during
+            // cleanup must make progress. Preserve the original thrown error.
+            while (frames.length) {
+                const frame = frames[frames.length - 1];
+                frames.length--;
+                try { release(frame); } catch { /* Continue unwinding. */ }
+                try { frame.walk.return(); } catch { /* Continue unwinding. */ }
+            }
+            throw error;
+        }
+        return value;
+    }
+    return scan({ modules, tracked: false, walk: visit(config, modules, visitChild) });
+}
+
 function warnIgnoredConfig(parsed, warn) {
-    const visit = (config, modules) => {
+    function inspect(config, modules) {
         if (config.canvasW !== undefined || config.canvasH !== undefined) {
             warn("config:canvas", "grid: canvas is ignored");
-        }
-        if (config.areaMin !== undefined || modules.some(m => m.areaMin !== undefined)) {
-            warn("config:area_min", "grid: area_min is ignored");
-        }
-        if (config.sideMax !== undefined || modules.some(m => m.sideMax !== undefined)) {
-            warn("config:side_max", "grid: side_max is ignored");
         }
         if (modules.some(m => m.ratio !== undefined)) {
             warn("config:ratio", "grid: fixed room ratio is ignored; ratio_max remains supported");
         }
+        if (modules.some(m => m.w !== undefined || m.h !== undefined)) {
+            warn("config:dimensions", "grid: requested room dimensions are ignored; use area for relative room size");
+        }
         if (config.cwc !== undefined || modules.some(m => m.cwc !== undefined)) {
             warn("config:cwc", "grid: cwc is ignored");
         }
-        for (const module of modules) {
-            if (module.inside) {
-                visit(module.inside.config, module.inside.modules);
-            }
+    }
+    function recursive(config, modules) {
+        inspect(config, modules);
+        for (const room of modules) {
+            if (room.inside) recursive(room.inside.config, room.inside.modules);
         }
+    }
+    function* visit(config, modules) {
+        inspect(config, modules);
+        for (const room of modules) {
+            if (room.inside) yield { room, config: room.inside.config, inside: room.inside };
+        }
+    }
+    walkInsideScopes(parsed.config, parsed.modules, visit, recursive);
+}
+
+function roomRequiresRectangle(room, config) {
+    if (room.shape !== undefined) return room.shape === "rect" && !!room.shapeRequired;
+    return !!(room.shapeRequired || config.shapeRequired);
+}
+
+// Each search stream compiles fresh mutable rooms. Sample the two authored
+// operands once on their original receivers, including on a public seed retry.
+function geometryLimitInputs() {
+    const operand = key => {
+        const values = new WeakMap();
+        return source => {
+            if (!values.has(source)) values.set(source, source[key]);
+            return values.get(source);
+        };
     };
-    visit(parsed.config, parsed.modules);
+    return { floor: operand("areaMin"), cap: operand("sideMax") };
+}
+
+function finiteLimit(value) {
+    return Number.isFinite(value) && value > 0 ? value : 0;
 }
 
 // Flatten parser rules into a uniform list; resolve target names to room indices.
 function compileRooms(modules, config, warnings, options = {}) {
     const warn = options.warn || makeWarningSink(warnings);
-    const scope = options.scope || "outer";
-    const rooms = modules.map((m, i) => ({
-        id: m.id,
-        index: i,
-        area: m.area,
-        ratioMax: m.ratioMax || config.ratioMax || 0,
-        sideMin: m.sideMin || config.sideMin || 0,
-        shape: m.shape,
-        shapeRequired: !!m.shapeRequired,
-        inside: m.inside,
-        parent: -1,
-        rules: [],
-    }));
+    const scope = options.scope ?? "outer";
+    const scopeKey = options.inside ? ["inside", options.scopeId ?? scope] : ["root"];
+    const location = options.inside ? `inside '${scope}'` : "at the root";
+    const warningKey = (kind, ...parts) => JSON.stringify([kind, scopeKey, ...parts]);
+    const inputs = options.limits ?? geometryLimitInputs();
+    const scopeFloor = inputs.floor(config) ?? options.parent?.scopeAreaMin;
+    const cap = inputs.cap(config) ?? options.parent?.sideMax;
+    const rooms = modules.map((m, i) => {
+        const shapeRequired = roomRequiresRectangle(m, config);
+        const floor = inputs.floor(m) ?? scopeFloor;
+        const inside = m.inside;
+        const limits = {};
+        if (floor != null) limits.areaMin = finiteLimit(floor);
+        if (cap != null) limits.sideMax = finiteLimit(cap);
+        // A room-local override never becomes its children's scope default.
+        if (inside && scopeFloor != null) limits.scopeAreaMin = finiteLimit(scopeFloor);
+        return {
+            id: m.id,
+            index: i,
+            area: m.area,
+            ...limits,
+            ratioMax: m.ratioMax || config.ratioMax || 0,
+            sideMin: m.sideMin ?? config.sideMin ?? 0,
+            shape: m.shape,
+            shapeRequired,
+            rect: shapeRequired || (m.shape ?? config.shapes ?? "rect") === "rect",
+            inside,
+            parent: -1,
+            rules: [],
+        };
+    });
     const idxOf = new Map(rooms.map(r => [r.id, r.index]));
 
     for (let i = 0; i < modules.length; i++) {
         for (const rule of modules[i].rules || []) {
             if (rule.subjectAny) {
-                const group = rule.subjectGroupId ?? `${modules[i].id}:${rule.type}`;
-                warn(`subject-any:${scope}:${group}`, `grid: any-subject rule group ${group} in '${scope}' is unsupported and was ignored`);
+                const group = rule.subjectGroupId ?? [modules[i].id, rule.type];
+                warn(warningKey("subject-any", group), `grid: any-subject rule group ${JSON.stringify(group)} ${location} is unsupported and was ignored`);
                 continue;
             }
             if (!GRID_RULE_KINDS.has(rule.type)) {
@@ -197,11 +311,11 @@ function compileRooms(modules, config, warnings, options = {}) {
                 continue;
             }
             if (options.inside && (rule.type === "at" || rule.type === "not_at" || rule.type === "enclosed")) {
-                warn(`inside-wall:${scope}:${modules[i].id}:${rule.type}`, `grid: '${modules[i].id}' ${rule.type} inside '${scope}' refers to canvas walls, not the parent, and was ignored`);
+                warn(warningKey("inside-wall", modules[i].id, rule.type), `grid: '${modules[i].id}' ${rule.type} inside '${scope}' refers to canvas walls, not the parent, and was ignored`);
                 continue;
             }
             if (rule.crossBoundary && (rule.type === "close" || rule.type === "far")) {
-                warn(`cross-boundary:${scope}:${modules[i].id}:${rule.type}`, `grid: cross-boundary ${rule.type} rule on '${modules[i].id}' is unsupported and was ignored`);
+                warn(warningKey("cross-boundary", modules[i].id, rule.type), `grid: cross-boundary ${rule.type} rule on '${modules[i].id}' ${location} is unsupported and was ignored`);
                 continue;
             }
             const c = {
@@ -212,24 +326,32 @@ function compileRooms(modules, config, warnings, options = {}) {
             };
 
             if (rule.type === "at" || rule.type === "not_at") {
-                c.dirs = normalizeDirs(rule.dir);
+                c.dirs = normalizeDirs(rule.dir, rule.type);
+                if (!c.dirs) {
+                    const label = value => typeof value === "string" ? value : `<${typeof value}>`;
+                    const invalidDirs = Array.isArray(rule.dir) ? Array.from(rule.dir, label) : label(rule.dir);
+                    warn(warningKey("invalid-directions", modules[i].id, rule.type, invalidDirs),
+                        `grid: ${rule.type} rule on '${modules[i].id}' ${location} has missing or unknown directions (${JSON.stringify(invalidDirs)}) and was ignored`);
+                    continue;
+                }
             } else if (rule.type === "enclosed") {
                 c.dirs = [];
             } else {
                 const names = Array.isArray(rule.target) ? rule.target : [rule.target];
                 c.targets = [];
                 c.externalTargets = [];
-                for (const n of names) {
+                for (const n of new Set(names)) {
                     if (idxOf.has(n)) {
                         c.targets.push(idxOf.get(n));
                     } else if (rule.crossBoundary) {
                         c.externalTargets.push(n);
                     } else {
-                        warnings.push(`grid: rule target '${n}' unknown in scope of '${modules[i].id}' — skipped`);
+                        warn(warningKey("unknown-target", modules[i].id, rule.type, n),
+                            `grid: ${rule.type} target '${n}' unknown for '${modules[i].id}' ${location} — skipped`);
                     }
                 }
                 if (!c.targets.length && !c.externalTargets.length) {
-                    warn(`empty-targets:${scope}:${modules[i].id}:${rule.type}`, `grid: ${rule.type} rule on '${modules[i].id}' has no known targets and was ignored`);
+                    warn(warningKey("empty-targets", modules[i].id, rule.type), `grid: ${rule.type} rule on '${modules[i].id}' ${location} has no known targets and was ignored`);
                     continue;
                 }
                 c.any = !!rule.any;
@@ -260,21 +382,91 @@ function compileRooms(modules, config, warnings, options = {}) {
     return rooms;
 }
 
-// Canvas-free: the canvas is ignored by the grid solver — only relative areas
-// matter. Area-less rooms (hallways) get a circulation share of the known sum.
-// Returns the total real area (cm^2) for square-cell sizing.
+// Allocate relative root-room quotas and return a representable square cell edge.
+// A measured scope reserves 7% of its measured sum for each area-less room.
 function computeQuotas(rooms, totalCells) {
-    const known = rooms.filter(r => r.area > 0);
-    const knownSum = known.reduce((s, r) => s + r.area, 0) || 1;
-    const per = knownSum * CIRCULATION_SHARE;
-    const unknownCount = rooms.length - known.length;
-
-    const total = knownSum + per * unknownCount;
-    for (const r of rooms) {
-        const a = r.area > 0 ? r.area : per;
-        r.quota = Math.max(1, Math.round((a / total) * totalCells));
+    if (rooms.length > totalCells) return null;
+    if (!rooms.length) return Math.sqrt(1 / totalCells);
+    let knownSum = 0;
+    let largest = 0;
+    let unknownCount = 0;
+    for (const room of rooms) {
+        if (room.area === undefined) unknownCount++;
+        else {
+            knownSum += room.area;
+            largest = Math.max(largest, room.area);
+        }
     }
-    return total;
+    if (!largest) {
+        const base = Math.floor(totalCells / rooms.length);
+        const remainder = totalCells % rooms.length;
+        rooms.forEach((room, i) => { room.quota = base + (i < remainder ? 1 : 0); });
+        // Retain the existing inferred physical scale without a phantom quota.
+        return Math.sqrt((1 + CIRCULATION_SHARE * rooms.length) / totalCells);
+    }
+
+    const perUnknown = knownSum * CIRCULATION_SHARE;
+    const total = knownSum + perUnknown * unknownCount;
+    // A nonzero subnormal quotient has already lost significant area bits.
+    // Scale before division for that range as well as for overflow/zero.
+    const ordinaryScale = Number.isFinite(total) && total / totalCells >= 2 ** -1022;
+    let totalUnits = 0;
+    let unknownUnits = 0;
+    if (!ordinaryScale) {
+        let knownUnits = 0;
+        for (const room of rooms) if (room.area !== undefined) knownUnits += room.area / largest;
+        unknownUnits = knownUnits * CIRCULATION_SHARE;
+        totalUnits = knownUnits + unknownUnits * unknownCount;
+    }
+    const shareOf = room => ordinaryScale
+        ? (room.area ?? perUnknown) / total
+        : (room.area === undefined ? unknownUnits : room.area / largest) / totalUnits;
+    let allocated = 0;
+    let hasMinimumAdjustment = false;
+    for (const room of rooms) {
+        const ideal = shareOf(room) * totalCells;
+        hasMinimumAdjustment ||= Math.round(ideal) === 0;
+        room.quota = Math.max(1, Math.round(ideal));
+        allocated += room.quota;
+    }
+    if (hasMinimumAdjustment && allocated > totalCells) {
+        // Reserve one cell per room, then apportion the remainder cumulatively.
+        // This is linear, deterministic, and cannot promise more cells than exist.
+        const remaining = totalCells - rooms.length;
+        let cumulative = 0;
+        let assigned = 0;
+        for (let i = 0; i < rooms.length; i++) {
+            cumulative += shareOf(rooms[i]);
+            const through = i === rooms.length - 1 ? remaining : Math.round(cumulative * remaining);
+            rooms[i].quota = 1 + through - assigned;
+            assigned = through;
+        }
+    }
+    return ordinaryScale ? Math.sqrt(total / totalCells)
+        : Math.sqrt(largest) * Math.sqrt(totalUnits / totalCells);
+}
+
+// An unspecified child gets one all-sibling average of the measured weights.
+// Use the same proportions for the parent's frontage estimate and child quotas.
+function childAreaShares(children) {
+    let largest = 0;
+    let sum = 0;
+    let unknowns = 0;
+    for (const child of children) {
+        if (child.area === undefined) unknowns++;
+        else {
+            largest = Math.max(largest, child.area);
+            sum += child.area;
+        }
+    }
+    if (!largest) return children.map(() => 1 / children.length);
+    if (!unknowns && Number.isFinite(sum)) return children.map(child => child.area / sum);
+
+    const weights = children.map(child => (child.area ?? 0) / largest);
+    const measured = weights.reduce((total, weight) => total + weight, 0);
+    const unknownWeight = measured / children.length;
+    const total = measured + unknowns * unknownWeight;
+    return weights.map((weight, i) => (children[i].area === undefined ? unknownWeight : weight) / total);
 }
 
 // =============================================================================
@@ -282,7 +474,9 @@ function computeQuotas(rooms, totalCells) {
 // =============================================================================
 
 function makeState(W, H, cellW, cellH, rooms) {
-    return { W, H, cellW, cellH, rooms, cells: new Int16Array(W * H).fill(-1) };
+    // Owners are registered room ordinals, including every replaced parent.
+    // Their range is independent of the number of simultaneously painted cells.
+    return { W, H, cellW, cellH, rooms, cells: new Int32Array(W * H).fill(-1) };
 }
 
 function neighborsOf(idx, W, H, out) {
@@ -307,12 +501,12 @@ function wallsOfCell(idx, W, H) {
     };
 }
 
+function touchesWall(walls, dir) {
+    return dir === "edge" ? walls.north || walls.south || walls.east || walls.west : !!walls[dir];
+}
+
 function onWall(idx, dir, W, H) {
-    const w = wallsOfCell(idx, W, H);
-    if (dir === "edge") {
-        return w.north || w.south || w.east || w.west;
-    }
-    return !!w[dir];
+    return touchesWall(wallsOfCell(idx, W, H), dir);
 }
 
 function distToWall(idx, dir, W, H) {
@@ -344,13 +538,19 @@ function manhattan(a, b, W) {
 // the touch predicate differs. `out` (optional, reused by the caller so the
 // hot growth path stays allocation-free) receives the per-axis runs: `vRun`
 // along y (shared vertical walls), `hRun` along x.
-function longestAxisRun(state, touch, out) {
+function longestAxisRun(state, touch, out, bounds) {
     const { W, H } = state;
+    // Every contact has an endpoint in the subject bbox; one-cell padding
+    // includes its neighboring endpoint. Callers without bounds scan the grid.
+    const x0 = bounds ? Math.max(0, bounds.x0 - 1) : 0;
+    const y0 = bounds ? Math.max(0, bounds.y0 - 1) : 0;
+    const x1 = bounds ? Math.min(W - 1, bounds.x1 + 1) : W - 1;
+    const y1 = bounds ? Math.min(H - 1, bounds.y1 + 1) : H - 1;
     let bestV = 0;
     let vEnd = -1;
-    for (let x = 0; x < W - 1; x++) {
+    for (let x = x0; x < x1; x++) {
         let run = 0;
-        for (let y = 0; y < H; y++) {
+        for (let y = y0; y <= y1; y++) {
             const idx = y * W + x;
             run = touch(idx, idx + 1) ? run + 1 : 0;
             if (run > bestV) {
@@ -361,9 +561,9 @@ function longestAxisRun(state, touch, out) {
     }
     let bestH = 0;
     let hEnd = -1;
-    for (let y = 0; y < H - 1; y++) {
+    for (let y = y0; y < y1; y++) {
         let run = 0;
-        for (let x = 0; x < W; x++) {
+        for (let x = x0; x <= x1; x++) {
             const idx = y * W + x;
             run = touch(idx, idx + W) ? run + 1 : 0;
             if (run > bestH) {
@@ -398,10 +598,10 @@ function regionHas(state, region, idx) {
 // for required-connect satisfaction (see ruleSatisfied's "connect" case and
 // extAdjTouches); plain summed length (stats.sharedLen) stays in use for
 // growth guidance and soft costs, where over-counting a corner is harmless.
-function straightSharedRun(state, cellsA, cellsB) {
+function straightSharedRun(state, cellsA, cellsB, bounds) {
     return longestAxisRun(state, (i, j) =>
         (regionHas(state, cellsA, i) && regionHas(state, cellsB, j)) ||
-        (regionHas(state, cellsB, i) && regionHas(state, cellsA, j)));
+        (regionHas(state, cellsB, i) && regionHas(state, cellsA, j)), undefined, bounds);
 }
 
 // Stats over the whole grid in one pass: sizes, bboxes, centroids, wall contact,
@@ -479,91 +679,286 @@ function collectStats(state) {
             runCache.set(a, m);
         }
         if (m.has(b)) return m.get(b);
-        const v = straightSharedRun(state, a, b);
+        const v = straightSharedRun(state, a, b, typeof a === "number" ? bbox[a] : undefined);
         m.set(b, v);
         return v;
     };
 
-    return {
+    let logical;
+    const stats = {
         sizes, bbox, centroids, walls, thin,
         sharedLen: (a, b) => shared.get(key(a, b)) || 0,
         straightRun,
+        regions: () => logical ??= logicalGeometry(state, stats, cellW, cellH),
     };
+    return stats;
 }
 
 // =============================================================================
 // Required rules
 // =============================================================================
 
-// External adjacency (inside-block child ↔ outer room by id) uses room ids
-// painted on the parent state before the inside solve; extAdj maps name → set
-// of cell indices adjacent to that outer room.
-function ruleSatisfied(c, state, stats, extAdj) {
-    const r = c.subject;
+// Registration is breadth-first in the solver. DFS intervals make membership
+// independent of that order, including on partially painted parent regions.
+function roomHierarchy(rooms) {
+    const children = rooms.map(() => []);
+    const byScope = new Map();
+    const roots = [];
+    for (let i = 0; i < rooms.length; i++) {
+        const parent = rooms[i].parent ?? -1;
+        if (parent >= 0 && parent < rooms.length) children[parent].push(i);
+        else roots.push(i);
+        if (!byScope.has(parent)) byScope.set(parent, new Map());
+        byScope.get(parent).set(rooms[i].id, i);
+    }
+    const order = [];
+    const entry = new Int32Array(rooms.length);
+    const end = new Int32Array(rooms.length);
+    const stack = roots.reverse();
+    while (stack.length) {
+        const i = stack.pop();
+        entry[i] = order.length;
+        order.push(i);
+        end[i] = order.length;
+        for (let j = children[i].length - 1; j >= 0; j--) stack.push(children[i][j]);
+    }
+    for (let j = order.length - 1; j >= 0; j--) {
+        const i = order[j], parent = rooms[i].parent;
+        if (parent >= 0 && parent < rooms.length) end[parent] = Math.max(end[parent], end[i]);
+    }
+    const contains = (room, owner) => owner >= 0 && entry[room] <= entry[owner] && entry[owner] < end[room];
+    const externalId = (subject, name) => {
+        const parent = rooms[subject]?.parent;
+        if (!(parent >= 0 && parent < rooms.length)) return undefined;
+        return byScope.get(rooms[parent].parent ?? -1)?.get(name);
+    };
+    return { order, entry, end, contains, externalId };
+}
+
+// One immutable board snapshot supplies both directly painted owners and
+// logical rooms. Lazy seam queries are valid only while that board is painted
+// and caller-supplied cell Sets remain unchanged.
+function logicalGeometry(state, stats, cellW, cellH) {
+    const { rooms, cells, W, H } = state;
+    const nested = rooms.some(room => room.parent >= 0 && room.parent < rooms.length);
+    const tree = nested ? roomHierarchy(rooms) : undefined;
+    const sizes = nested ? stats.sizes.slice() : stats.sizes;
+    const boxes = nested ? stats.bbox.map(box => ({ ...box })) : stats.bbox;
+    if (tree) {
+        for (let j = tree.order.length - 1; j >= 0; j--) {
+            const i = tree.order[j], p = rooms[i].parent;
+            if (!(p >= 0 && p < rooms.length)) continue;
+            sizes[p] += sizes[i];
+            const parent = boxes[p], child = boxes[i];
+            parent.x0 = Math.min(parent.x0, child.x0);
+            parent.y0 = Math.min(parent.y0, child.y0);
+            parent.x1 = Math.max(parent.x1, child.x1);
+            parent.y1 = Math.max(parent.y1, child.y1);
+        }
+    }
+    const size = region => region instanceof Set ? region.size : sizes[region] ?? 0;
+    const contains = (room, owner) => tree ? tree.contains(room, owner) : room === owner;
+    const isParent = region => typeof region === "number" && tree && tree.end[region] > tree.entry[region] + 1;
+    const member = (region, cell) => region instanceof Set ? region.has(cell) : contains(region, cells[cell]);
+    const externalId = (subject, name) => tree?.externalId(subject, name);
+    const wall = (room, dir) => {
+        if (!isParent(room)) return touchesWall(stats.walls[room], dir);
+        const b = boxes[room];
+        switch (dir) {
+            case "north": return b.y0 === 0;
+            case "south": return b.y1 === H - 1;
+            case "west": return b.x0 === 0;
+            case "east": return b.x1 === W - 1;
+            case "edge": return b.x0 === 0 || b.x1 === W - 1 || b.y0 === 0 || b.y1 === H - 1;
+            default: return false;
+        }
+    };
+    const rectangle = room => size(room) > 0 &&
+        size(room) === (boxes[room].x1 - boxes[room].x0 + 1) * (boxes[room].y1 - boxes[room].y0 + 1);
+    const bounds = room => sizes[room] > 0 ? boxes[room] : null;
+    // Logical rule operands use occupied-cell centers. Direct stats retain
+    // their fast path; parent moments and supplied regions are prepared lazily.
+    let centers;
+    let regionCenters;
+    const centroid = room => {
+        if (room instanceof Set) {
+            if (!room.size) return null;
+            regionCenters ??= new Map();
+            if (!regionCenters.has(room)) {
+                let x = 0, y = 0;
+                for (const cell of room) { x += cell % W; y += Math.floor(cell / W); }
+                regionCenters.set(room, { x: x / room.size, y: y / room.size });
+            }
+            return regionCenters.get(room);
+        }
+        if (!sizes[room]) return null;
+        if (!isParent(room)) return stats.centroids[room];
+        if (!centers) {
+            centers = stats.centroids.map((c, i) => ({
+                x: Math.round(c.x * stats.sizes[i]), y: Math.round(c.y * stats.sizes[i]),
+            }));
+            for (let j = tree.order.length - 1; j >= 0; j--) {
+                const i = tree.order[j], parent = rooms[i].parent;
+                if (parent >= 0 && parent < rooms.length) {
+                    centers[parent].x += centers[i].x;
+                    centers[parent].y += centers[i].y;
+                }
+                if (sizes[i]) {
+                    centers[i].x /= sizes[i];
+                    centers[i].y /= sizes[i];
+                }
+            }
+        }
+        return centers[room];
+    };
+    const scanSeam = (a, b, axes) => longestAxisRun(state, (i, j) =>
+        (member(a, i) && member(b, j)) || (member(b, i) && member(a, j)), axes,
+        typeof a === "number" ? boxes[a] : boxes[b]);
+    const runs = new Map();
+    const run = (a, b) => {
+        if (!isParent(a) && !isParent(b)) return stats.straightRun(a, b);
+        if (!runs.has(a)) runs.set(a, new Map());
+        const cached = runs.get(a);
+        if (!cached.has(b)) cached.set(b, scanSeam(a, b, undefined));
+        return cached.get(b);
+    };
+    // Explicit regions are caller supplied and may overlap. Cache this check
+    // with the same board lifetime as seam queries; an interior edge is no door.
+    const overlapCache = new Map();
+    const overlap = (a, b) => {
+        if (!overlapCache.has(a)) overlapCache.set(a, new Map());
+        const cached = overlapCache.get(a);
+        if (!cached.has(b)) {
+            let explicit = a instanceof Set ? a : b;
+            let other = explicit === a ? b : a;
+            if (other instanceof Set && other.size < explicit.size) [explicit, other] = [other, explicit];
+            let found = false;
+            for (const cell of explicit) {
+                if (member(other, cell)) { found = true; break; }
+            }
+            cached.set(b, found);
+        }
+        return cached.get(b);
+    };
+    const physicalPair = (a, b) => {
+        if (!size(a) || !size(b) || a === b) return false;
+        if (a instanceof Set || b instanceof Set) return !overlap(a, b);
+        return !tree || !(contains(a, b) || contains(b, a));
+    };
+    const directPair = (a, b) => typeof a === "number" && typeof b === "number" && !isParent(a) && !isParent(b);
+    let sharedLengths;
+    const sharedLength = (a, b) => {
+        if (!physicalPair(a, b)) return null;
+        if (directPair(a, b)) return stats.sharedLen(a, b);
+        sharedLengths ??= new Map();
+        if (!sharedLengths.has(a)) sharedLengths.set(a, new Map());
+        const cached = sharedLengths.get(a);
+        if (!cached.has(b)) {
+            // Count each facing edge once, in collectStats' row/axis order.
+            // A one-cell pad contains every edge incident to this subject.
+            const box = typeof a === "number" ? boxes[a] : typeof b === "number" ? boxes[b] : null;
+            const x0 = box ? Math.max(0, box.x0 - 1) : 0, x1 = box ? Math.min(W - 1, box.x1) : W - 1;
+            const y0 = box ? Math.max(0, box.y0 - 1) : 0, y1 = box ? Math.min(H - 1, box.y1) : H - 1;
+            const edge = (i, j) => (member(a, i) && member(b, j)) || (member(b, i) && member(a, j));
+            let total = 0;
+            for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+                const i = y * W + x;
+                if (x + 1 < W && edge(i, i + 1)) total += cellH;
+                if (y + 1 < H && edge(i, i + W)) total += cellW;
+            }
+            cached.set(b, total);
+        }
+        return cached.get(b);
+    };
+    // null denotes an invalid physical pair. A disjoint untouched pair has a
+    // measured seam of zero. Production boards are square; other observations
+    // scale the two axis runs independently before comparing their lengths.
+    let metricWidths;
+    const seamCm = (a, b) => {
+        if (!physicalPair(a, b)) return null;
+        if (directPair(a, b) && !stats.sharedLen(a, b)) return 0;
+        if (typeof a === "number" && typeof b === "number" && a > b) [a, b] = [b, a];
+        if (state.cellW === state.cellH) return run(a, b) * state.cellW;
+        metricWidths ??= new Map();
+        if (!metricWidths.has(a)) metricWidths.set(a, new Map());
+        const cached = metricWidths.get(a);
+        if (!cached.has(b)) {
+            const axes = { vRun: 0, hRun: 0 };
+            scanSeam(a, b, axes);
+            cached.set(b, Math.max(axes.vRun * state.cellH, axes.hRun * state.cellW));
+        }
+        return cached.get(b);
+    };
+    const pair = (kind, a, b, cwl) => {
+        if (!physicalPair(a, b)) return false;
+        if (directPair(a, b)) {
+            const touching = stats.sharedLen(a, b) > 0;
+            if (kind === "far") return !touching;
+            if (!touching || kind === "close" || cwl - Math.min(state.cellW, state.cellH) <= 1e-6) return touching;
+        }
+        if (kind === "far") return run(a, b) === 0;
+        if (kind === "close") return run(a, b) > 0;
+        // Preserve the subject's bounded scan on ordinary square boards.
+        // Reporting's metric cache orders IDs and can choose a much larger target.
+        const width = state.cellW === state.cellH ? run(a, b) * state.cellW : seamCm(a, b);
+        return width > 0 && cwl - width <= 1e-6;
+    };
+    return { size, bounds, centroid, wall, rectangle, pair, seamCm, sharedLength,
+        physicalPair, externalId, contains, isParent };
+}
+
+function suppliedRegion(extAdj, name) {
+    return extAdj && Object.hasOwn(extAdj, name) ? extAdj[name] : undefined;
+}
+
+// A compound parent rule can reserve different construction widths on its
+// physical opponents. Its authored width and quantifier govern delivery.
+function constructionCwl(rule, target) {
+    return rule.targetCwls?.get(target) ?? rule.cwl ?? 0;
+}
+
+function widenedDoor(rule) {
+    return rule.required && rule.kind === "connect" && rule.origCwl != null
+        && (rule.targetCwls !== undefined || rule.origCwl !== rule.cwl);
+}
+
+function regionRuleSatisfied(c, geometry, subject, delivered, resolveExternal) {
+    if (!geometry.size(subject)) return false;
     switch (c.kind) {
         case "at":
-            return c.dirs.every(d => d === "edge"
-                ? DIRS.some(w => stats.walls[r][w])
-                : stats.walls[r][d]);
+            return c.dirs.every(dir => geometry.wall(subject, dir));
         case "not_at":
-            if (c.dirs[0] === "edge") {
-                return !DIRS.some(w => stats.walls[r][w]);
-            }
-            return c.dirs.every(d => !stats.walls[r][d]);
+            return !c.dirs.some(dir => geometry.wall(subject, dir));
         case "enclosed":
-            return !DIRS.some(w => stats.walls[r][w]);
-        case "connect": {
-            // satisfaction needs a straight run wide enough for a door, not
-            // merely a summed contact of that length (a corner-wrapped
-            // contact can sum to cwl with no single segment that wide)
-            const ok = t => {
-                // sum 0 <=> run 0 (a single shared edge is itself a run of
-                // 1): the cheap map lookup skips the O(W*H) scan for every
-                // non-touching pair, which dominates hot paths like the
-                // no-regression check in tryTransfer
-                if (stats.sharedLen(r, t) === 0) return false;
-                if (c.cwl === 0) return true;
-                return stats.straightRun(r, t) * state.cellW >= c.cwl - 1e-6;
-            };
-            const okExt = name => extAdjTouches(state, stats, r, name, extAdj, c.cwl);
-            const results = [...c.targets.map(ok), ...c.externalTargets.map(okExt)];
-            if (!results.length) {
-                return true;
-            }
-            return c.any ? results.some(Boolean) : results.every(Boolean);
-        }
-        case "close": {
-            const ok = t => stats.sharedLen(r, t) > 0;
-            if (!c.targets.length) return true;
-            return c.any ? c.targets.some(ok) : c.targets.every(ok);
-        }
+            return !geometry.wall(subject, "edge");
+        case "connect":
+        case "close":
         case "far": {
-            const ok = t => stats.sharedLen(r, t) === 0;
-            if (!c.targets.length) return true;
-            return c.any ? c.targets.some(ok) : c.targets.every(ok);
+            const ok = target => geometry.pair(c.kind, subject, target,
+                delivered ? c.origCwl ?? c.cwl ?? 0 : constructionCwl(c, target));
+            const okExt = name => ok(resolveExternal(name));
+            if (!c.targets.length && !c.externalTargets?.length) return true;
+            return c.any
+                ? c.targets.some(ok) || (c.externalTargets?.some(okExt) ?? false)
+                : c.targets.every(ok) && (c.externalTargets?.every(okExt) ?? true);
         }
-        default:
-            return true;
+        default: return true;
     }
 }
 
-// Straight-run satisfaction between room r's cells and an external region
-// given by extAdj[name] = Set of full-grid cells owned by that outer room.
-// Same door-width reasoning as ruleSatisfied's connect case: a summed
-// contact of cwl wrapped around a corner is not a door.
-function extAdjTouches(state, stats, r, name, extAdj, cwl) {
-    const cellSet = extAdj?.[name];
-    if (!cellSet) {
-        return false;
-    }
-    const run = stats.straightRun(r, cellSet);
-    return run > 0 && (cwl === 0 || run * state.cellW >= cwl - 1e-6);
+function ruleSatisfied(c, stats, extAdj, delivered = false) {
+    const geometry = stats.regions();
+    const resolve = name => geometry.externalId(c.subject, name) ?? suppliedRegion(extAdj, name);
+    return regionRuleSatisfied(c, geometry, c.subject, delivered, resolve);
 }
 
-// Union of full-grid cells owned by any room index in idxs — used to
-// re-evaluate an inside-block parent's own required rule (see
-// connectSatisfiedFromRegion) since the parent owns no cells itself once its
-// children replace it in activeIdxs.
+function extAdjTouches(stats, r, name, extAdj, cwl) {
+    const geometry = stats.regions();
+    const target = geometry.externalId(r, name) ?? suppliedRegion(extAdj, name);
+    return geometry.pair("connect", r, target, cwl);
+}
+
+// Explicit painted-owner union for callers supplying their own cell region.
 function unionCells(state, idxs) {
     const set = idxs instanceof Set ? idxs : new Set(idxs);
     const out = new Set();
@@ -575,25 +970,14 @@ function unionCells(state, idxs) {
     return out;
 }
 
-// Same satisfaction semantics as ruleSatisfied's "connect" case, but the
-// subject is an arbitrary cell region (typically unionCells of an inside
-// parent's children) rather than a room index. Only "connect" is supported —
-// the only required-rule kind an inside-block parent carries on itself in
-// practice; at/not_at/enclosed on such a parent stay out of scope (see
-// GRID_HANDOFF known gaps).
+// Explicit subject sets can represent an unregistered room. Numerical targets
+// and exterior names still use their own declared identities and delivered width.
 function connectSatisfiedFromRegion(state, c, region, extAdj) {
-    const cwl = c.origCwl ?? c.cwl;
-    const runOk = run => run > 0 && (cwl === 0 || run * state.cellW >= cwl - 1e-6);
-    const ok = t => runOk(straightSharedRun(state, region, t));
-    const okExt = name => {
-        const cellSet = extAdj?.[name];
-        return cellSet ? runOk(straightSharedRun(state, region, cellSet)) : false;
-    };
-    const results = [...c.targets.map(ok), ...(c.externalTargets || []).map(okExt)];
-    if (!results.length) {
-        return true;
-    }
-    return c.any ? results.some(Boolean) : results.every(Boolean);
+    const stats = collectStats(state);
+    const geometry = stats.regions();
+    const subject = typeof region === "number" && geometry.isParent(region) ? unionCells(state, [region]) : region;
+    const resolve = name => extAdj === undefined ? geometry.externalId(c.subject, name) : suppliedRegion(extAdj, name);
+    return regionRuleSatisfied({ ...c, kind: "connect" }, geometry, subject, true, resolve);
 }
 
 function requiredRules(rooms) {
@@ -610,34 +994,39 @@ function requiredRules(rooms) {
 
 function unsatisfiedRequired(state, extAdj) {
     const stats = collectStats(state);
-    return requiredRules(state.rooms).filter(c => !ruleSatisfied(c, state, stats, extAdj));
+    return requiredRules(state.rooms).filter(c => !ruleSatisfied(c, stats, extAdj));
 }
 
 function requiredShapeViolations(state, roomIdxs) {
-    return roomIdxs.filter(roomIdx => state.rooms[roomIdx].shapeRequired && !isRectangle(state, roomIdx));
+    const required = roomIdxs.filter(roomIdx => state.rooms[roomIdx].shapeRequired);
+    if (!required.length) return [];
+    const geometry = collectStats(state).regions();
+    return required.filter(roomIdx => !geometry.rectangle(roomIdx));
 }
 
 // =============================================================================
 // Coarse solve: seeds
 // =============================================================================
 
-// Adjacency demands a seed must satisfy right away: required connects (own or
-// mirrored via 'pull' with a non-any source) whose partner already has cells
-// on the grid or a placed seed. Satisfying them at seed time makes the rule
-// hold by construction — grown cells are never taken back below cwl.
-function seedAdjacencyDemands(room, state, seeds) {
+// Seed reach and subsequent tethers use the placed partners of required
+// connects and their mandatory mirrored pulls. During seeding, a distinct
+// future alternative can still witness an ANY. Tethers use the painted board.
+function seedAdjacencyDemands(room, state, seeds, deferUnplacedAny = false, painted = null) {
     const demands = [];
-    const present = t => seeds[t] !== undefined || state.cells.includes(t);
+    const present = t => seeds[t] !== undefined || (painted ? painted.has(t) : state.cells.includes(t));
 
     for (const c of room.rules) {
         if (c.kind === "connect" && c.required) {
-            const placed = c.targets.filter(present);
             if (c.any) {
-                if (placed.length) {
+                // A mixed existential gets a single local-or-exterior tether.
+                if (c.externalTargets?.length) continue;
+                const targets = deferUnplacedAny ? c.targets.filter(t => t !== room.index) : c.targets;
+                const placed = targets.filter(present);
+                if (placed.length && (!deferUnplacedAny || placed.length === targets.length)) {
                     demands.push(placed);
                 }
             } else {
-                for (const t of placed) {
+                for (const t of c.targets.filter(present)) {
                     demands.push([t]);
                 }
             }
@@ -651,49 +1040,35 @@ function seedAdjacencyDemands(room, state, seeds) {
     return demands;
 }
 
-function seedCandidates(room, state, taken, seeds = {}) {
+function seedCandidates(room, state, taken, seeds, relaxed, painted) {
     const { W, H } = state;
     const req = room.rules.filter(c => c.required);
-    const demands = seedAdjacencyDemands(room, state, seeds);
+    const demands = seedAdjacencyDemands(room, state, seeds, true, painted);
+    // Pinned rooms have no seed freedom; their tether can cross the board.
+    const pinned = req.some(c => c.kind === "at" && c.dirs.some(d => d !== "edge"));
+    const reach = pinned ? W + H : Math.min(Math.max(Math.ceil(room.quota * 0.6), 2), 4);
     const out = [];
 
     for (let idx = 0; idx < W * H; idx++) {
         if (taken.has(idx) || state.cells[idx] !== -1) {
             continue;
         }
-        if (room.isHub && state.anchorCells?.has(idx)) {
-            continue;
-        }
-        let legal = true;
-        for (const c of req) {
-            if (c.kind === "at") {
-                legal = c.dirs.every(d => onWall(idx, d, W, H));
-            } else if (c.kind === "not_at") {
-                legal = c.dirs[0] === "edge"
-                    ? !onWall(idx, "edge", W, H)
-                    : c.dirs.every(d => !onWall(idx, d, W, H));
-            } else if (c.kind === "enclosed") {
-                legal = !onWall(idx, "edge", W, H);
-            }
-            if (!legal) {
-                break;
-            }
-        }
-        if (!legal) {
+        if (!cellLegalForRoom(state, idx, room) ||
+            (!relaxed && req.some(c => c.kind === "at" && c.dirs.some(d => !onWall(idx, d, W, H))))) {
             continue;
         }
 
         // within reach of every demanded partner: the tether stage closes the
         // gap. Wall-pinned rooms (required directional 'at') have no seed
         // freedom — the tether corridor must come to them, however far away
-        const pinned = req.some(c => c.kind === "at" && c.dirs.some(d => d !== "edge"));
-        const reach = pinned ? W + H : Math.min(Math.max(Math.ceil(room.quota * 0.6), 2), 4);
         const adjOk = demands.every(options => options.some(t => {
             if (seeds[t] !== undefined && manhattan(idx, seeds[t], W) <= reach) {
                 return true;
             }
-            for (let i = 0; i < state.cells.length; i++) {
-                if (state.cells[i] === t && manhattan(idx, i, W) <= reach) {
+            const owned = painted.get(t);
+            if (!owned) return false;
+            for (const i of owned) {
+                if (manhattan(idx, i, W) <= reach) {
                     return true;
                 }
             }
@@ -706,7 +1081,7 @@ function seedCandidates(room, state, taken, seeds = {}) {
     return out;
 }
 
-function scoreSeed(idx, room, state, seeds, rng) {
+function scoreSeed(idx, room, state, seeds, rng, taken) {
     const { W, H } = state;
     let s = rng();
 
@@ -756,7 +1131,7 @@ function scoreSeed(idx, room, state, seeds, rng) {
 
     // spread seeds apart so regions have room to grow
     let minD = Infinity;
-    for (const sIdx of Object.values(seeds)) {
+    for (const sIdx of taken) {
         minD = Math.min(minD, manhattan(idx, sIdx, W));
     }
     if (minD !== Infinity) {
@@ -786,21 +1161,90 @@ function constraintHardness(room) {
     return h;
 }
 
-function placeSeeds(roomIdxs, state, rng) {
+// Keep the incoming clause: another target of an ANY can replace this seed
+// only while that alternative can still make the required physical relation.
+function requiredIncomingSeedRules(rooms) {
+    const incoming = rooms.map(() => []);
+    for (const c of requiredRules(rooms)) {
+        if (!c.targets) continue;
+        for (const t of c.targets) if (t !== c.subject) incoming[t].push(c);
+    }
+    return incoming;
+}
+
+function projectedSeedRules(state, seeds, room, idx) {
+    const cells = state.cells.slice();
+    for (const [owner, seed] of Object.entries(seeds)) cells[seed] = +owner;
+    cells[idx] = room;
+    const board = { ...state, cells };
+    const geometry = collectStats(board).regions();
+    const neighbors = [0, 0, 0, 0];
+    const borders = (cell, owner) => {
+        const n = neighborsOf(cell, board.W, board.H, neighbors);
+        for (let j = 0; j < n; j++) if (cells[neighbors[j]] === owner) return true;
+        return false;
+    };
+
+    // Either end here is the sealed singleton. All its neighbors already
+    // have fixed owners, so a distinct future local room cannot touch it.
+    const sealed = { ...geometry, pair(kind, a, b, cwl) {
+        if (kind === "far" && typeof b === "number" && a !== b && (!geometry.size(a) || !geometry.size(b))) return true;
+        return geometry.pair(kind, a, b, cwl);
+    } };
+    const ownRule = c => regionRuleSatisfied(c, sealed, c.subject, false, name => geometry.externalId(c.subject, name));
+
+    // Certify an alternative with an actual seam or one straight span it can
+    // occupy now. Each side may use its current cells and their legal free
+    // neighbors; an unplaced room may start on a free span. Keep each side
+    // consistent along the seam so the proposed frontage connects at both ends.
+    const canOccupy = (owner, cell) => cells[cell] === owner ||
+        (cells[cell] === -1 && cellLegalForRoom(board, cell, board.rooms[owner])
+            && (!geometry.size(owner) || borders(cell, owner)));
+    const alternative = (c, t) => {
+        const s = c.subject;
+        if (s === t) return false;
+        const cwl = constructionCwl(c, t);
+        if (geometry.pair(c.kind, s, t, cwl)) return true;
+        if (c.kind === "far") {
+            return !geometry.size(t) && cells.some((v, i) => v === -1 && canOccupy(t, i) && !borders(i, s));
+        }
+        const frontage = (a, b) => {
+            const axes = board.cellW === board.cellH ? undefined : { vRun: 0, hRun: 0 };
+            const run = longestAxisRun(board, (i, j) => canOccupy(a, i) && canOccupy(b, j), axes, undefined);
+            const width = axes ? Math.max(axes.vRun * board.cellH, axes.hRun * board.cellW) : run * board.cellW;
+            return run > 0 && (c.kind === "close" || cwl - width <= 1e-6);
+        };
+        return frontage(s, t) || frontage(t, s);
+    };
+    const incomingRule = (c, owner) => sealed.pair(c.kind, c.subject, owner, constructionCwl(c, owner)) ||
+        (c.any && c.targets.some(t => t !== owner && alternative(c, t)));
+    return { ownRule, incomingRule };
+}
+
+function placeSeeds(roomIdxs, state, rng, relaxed = false) {
     const rooms = state.rooms;
     const order = roomIdxs.slice().sort((a, b) =>
         (constraintHardness(rooms[b]) - constraintHardness(rooms[a])) ||
         (rooms[b].quota - rooms[a].quota));
 
     const seeds = {};
+    // Placement changes only the seed map. Painted cells stay fixed until
+    // the caller commits this result, so one row-major index serves the search.
+    const painted = new Map();
+    for (let i = 0; order.length && i < state.cells.length; i++) {
+        const owner = state.cells[i];
+        if (owner < 0) continue;
+        if (!painted.has(owner)) painted.set(owner, []);
+        painted.get(owner).push(i);
+    }
     let budget = SEED_NODE_BUDGET;
     const { W, H } = state;
     const nbA = [0, 0, 0, 0];
     const nbB = [0, 0, 0, 0];
+    const incoming = relaxed ? requiredIncomingSeedRules(rooms) : undefined;
 
-    // a sealed seed can neither grow nor tether — candidates must keep an open
-    // neighbor themselves (waivable when all their demands are already adjacent)
-    // and must NEVER take an adjacent seed's last open neighbor
+    // Reserve room to grow or tether. Only relaxed placement can take an
+    // existing seed's final opening, when that singleton is already complete.
     const hasOpenNeighbor = (idx, taken) => {
         const isOpen = i => state.cells[i] === -1 && !taken.has(i) && i !== idx;
         const nn = neighborsOf(idx, W, H, nbA);
@@ -812,7 +1256,7 @@ function placeSeeds(roomIdxs, state, rng) {
         return false;
     };
 
-    const sealsNeighborSeed = (idx, taken) => {
+    const sealsNeighborSeed = (idx, taken, complete = undefined) => {
         const isOpen = i => state.cells[i] === -1 && !taken.has(i) && i !== idx;
         const nn = neighborsOf(idx, W, H, nbA);
         for (let i = 0; i < nn; i++) {
@@ -827,7 +1271,7 @@ function placeSeeds(roomIdxs, state, rng) {
                     break;
                 }
             }
-            if (!ok) {
+            if (!ok && !complete?.(nbA[i])) {
                 return true;
             }
         }
@@ -843,11 +1287,12 @@ function placeSeeds(roomIdxs, state, rng) {
         }
         const r = order[i];
         const taken = new Set(Object.values(seeds));
+        let adjacentDemands;
 
-        // sealed is acceptable when every demanded partner is directly adjacent
-        // (nothing left to tether; the room just can't grow much)
+        // A seed with no opening can use a present, adjacent ANY witness.
+        // A future option only defers reach while there is room to tether.
         const demandsAdjacent = (idx) => {
-            const demands = seedAdjacencyDemands(rooms[r], state, seeds);
+            const demands = adjacentDemands ??= seedAdjacencyDemands(rooms[r], state, seeds, false, painted);
             if (!demands.length) {
                 return false;
             }
@@ -862,10 +1307,30 @@ function placeSeeds(roomIdxs, state, rng) {
             }));
         };
 
-        const cands = seedCandidates(rooms[r], state, taken, seeds)
-            .filter(idx => !sealsNeighborSeed(idx, taken) && (hasOpenNeighbor(idx, taken) || demandsAdjacent(idx)))
-            .map(idx => ({ idx, s: scoreSeed(idx, rooms[r], state, seeds, rng) }))
-            .sort((a, b) => b.s - a.s)
+        const pins = relaxed ? [...new Set(rooms[r].rules.filter(c => c.required && c.kind === "at").flatMap(c => c.dirs))] : [];
+        const eligible = idx => {
+            if (!relaxed) return !sealsNeighborSeed(idx, taken) && (hasOpenNeighbor(idx, taken) || demandsAdjacent(idx));
+
+            // Read the same hypothetical board for both ends of a seal. With
+            // no hard rules the quota alone decides, without collecting stats.
+            let projected;
+            const rules = () => projected ??= projectedSeedRules(state, seeds, r, idx);
+            const complete = cell => {
+                const owner = cell === idx ? r : order.find(other => seeds[other] === cell);
+                return rooms[owner].quota === 1
+                    && rooms[owner].rules.every(c => !c.required || rules().ownRule(c))
+                    && incoming[owner].every(c => rules().incomingRule(c, owner));
+            };
+            if (sealsNeighborSeed(idx, taken, complete)) return false;
+            if (hasOpenNeighbor(idx, taken)) return true;
+            if (rooms[r].quota === 1) return complete(idx);
+            return pins.every(d => onWall(idx, d, W, H)) && demandsAdjacent(idx);
+        };
+        const cands = seedCandidates(rooms[r], state, taken, seeds, relaxed, painted)
+            .filter(eligible)
+            .map(idx => ({ idx, s: scoreSeed(idx, rooms[r], state, seeds, rng, taken),
+                walls: pins.reduce((n, d) => n + Number(onWall(idx, d, W, H)), 0) }))
+            .sort((a, b) => b.walls - a.walls || b.s - a.s)
             .map(c => c.idx);
 
         for (const idx of cands.slice(0, SEED_CANDIDATES_PER_ROOM)) {
@@ -893,8 +1358,8 @@ function placeSeeds(roomIdxs, state, rng) {
 // disappears, and the 'connect any hallways' family holds nearly by
 // construction — random hub growth was the dominant attempt killer (79/80
 // attempts died routing corridors on bad seeds). Multiple hub rooms become
-// consecutive segments along the span, so hub-hub required connects hold and
-// each segment touches one end wall ('hallways at edge'). Orientation,
+// consecutive segments along the span. Neighboring segments touch each other,
+// and the first and last segments reach the end walls. Orientation,
 // position and segment order are per-attempt search variables.
 // Returns the spine spec { horizontal, p, t } (stored as state.spine) or null.
 function paintSpine(state, hubIdxs, rng) {
@@ -913,6 +1378,9 @@ function paintSpine(state, hubIdxs, rng) {
     const p = 1 + Math.floor(rng() * (depth - t - 1));
 
     const order = shuffled(hubIdxs, rng);
+    if (order.length > span) {
+        return null;
+    }
     const cum = [];
     let acc = 0;
     for (const i of order) {
@@ -920,14 +1388,16 @@ function paintSpine(state, hubIdxs, rng) {
         cum.push(acc);
     }
 
+    // Keep proportional midpoint cuts while reserving one position per hub.
+    let segment = 0;
     for (let s = 0; s < span; s++) {
-        const f = ((s + 0.5) / span) * acc;
-        let k = 0;
-        while (k < cum.length - 1 && f >= cum[k]) {
-            k++;
+        const midpoint = ((s + 0.5) / span) * acc;
+        const remainingHubs = order.length - segment - 1;
+        if (s > 0 && remainingHubs > 0 && (midpoint >= cum[segment] || span - s === remainingHubs)) {
+            segment++;
         }
         for (let d = p; d < p + t; d++) {
-            cells[horizontal ? d * W + s : s * W + d] = order[k];
+            cells[horizontal ? d * W + s : s * W + d] = order[segment];
         }
     }
     return { horizontal, p, t };
@@ -1059,9 +1529,6 @@ function tetherRooms(state, roomIdxs, mask, extAdj, bestEffort = false) {
 
     for (const r of order) {
         const demands = seedAdjacencyDemands(rooms[r], state, {});
-        const extDemands = rooms[r].rules
-            .filter(c => c.kind === "connect" && c.required && c.externalTargets?.length && extAdj)
-            .flatMap(c => c.any ? [c.externalTargets.map(n => extAdj[n]).filter(Boolean)] : c.externalTargets.map(n => [extAdj[n]]).filter(o => o[0]));
 
         for (const options of demands) {
             const isTarget = i => options.some(t => cells[i] === t);
@@ -1088,13 +1555,18 @@ function tetherRooms(state, roomIdxs, mask, extAdj, bestEffort = false) {
                 continue;
             }
         }
-        for (const options of extDemands) {
-            const isTarget = i => options.some(set => set.has(i));
-            if (touchesTarget(state, r, isTarget)) {
-                continue;
-            }
-            if (!carveFreePath(state, r, isTarget, mask, !bestEffort) && !bestEffort) {
-                return false;
+        if (extAdj) {
+            for (const rule of rooms[r].rules) {
+                if (rule.kind !== "connect" || !rule.required || !rule.externalTargets.length) continue;
+                const regions = rule.externalTargets.map(name => suppliedRegion(extAdj, name)).filter(set => set?.size);
+                if (!regions.length && (!rule.any || !rule.targets.length)) continue;
+                const targets = rule.any
+                    ? [i => rule.targets.includes(cells[i]) || regions.some(set => set.has(i))]
+                    : regions.map(set => i => set.has(i));
+                for (const isTarget of targets) {
+                    if (!touchesTarget(state, r, isTarget)
+                        && !carveFreePath(state, r, isTarget, mask, !bestEffort) && !bestEffort) return false;
+                }
             }
         }
     }
@@ -1110,7 +1582,7 @@ function touchesTarget(state, r, isTarget) {
         }
         const nn = neighborsOf(i, W, H, nb);
         for (let j = 0; j < nn; j++) {
-            if (isTarget(nb[j])) {
+            if (cells[nb[j]] !== r && isTarget(nb[j])) {
                 return true;
             }
         }
@@ -1120,46 +1592,62 @@ function touchesTarget(state, r, isTarget) {
 
 // BFS from room r's cells through FREE masked cells to any cell where isTarget
 // holds; claims the path for r. Free-only: never disturbs other rooms, and
-// prefers not to claim the last open neighbor of a foreign room (that would
-// seal it before its own tether/growth). allowSeals permits a sealing corridor
-// as a second pass, i.e. when the caller would otherwise have to give up.
+// preserves a foreign room's free exit across the entire guarded path. A few
+// deterministic reservations can reroute a path that consumes all its exits.
+// allowSeals permits a final sealing pass if guarded routing is exhausted.
 function carveFreePath(state, r, isTarget, mask, allowSeals = true) {
     const { W, H, cells } = state;
     const nb = [0, 0, 0, 0];
     const nb2 = [0, 0, 0, 0];
-
-    // sealsSomeRoom runs inside the BFS neighbor loop, so its inner scan needs
-    // its own scratch buffer: sharing nb made the BFS read stale neighbors and
-    // walk to cells that are not adjacent to the current one.
     const nb3 = [0, 0, 0, 0];
+    let exits;
+
+    // The board stays unchanged throughout the search. Row-major insertion
+    // gives every owner distinct physical exits in deterministic retry order.
+    const freeExits = () => {
+        if (exits) return exits;
+        exits = new Map();
+        for (let cell = 0; cell < cells.length; cell++) {
+            if (cells[cell] !== -1) continue;
+            const count = neighborsOf(cell, W, H, nb3);
+            for (let j = 0; j < count; j++) {
+                const owner = cells[nb3[j]];
+                if (owner < 0 || owner === r) continue;
+                if (!exits.has(owner)) exits.set(owner, new Set());
+                exits.get(owner).add(cell);
+            }
+        }
+        return exits;
+    };
 
     const sealsSomeRoom = (o) => {
         const nn = neighborsOf(o, W, H, nb2);
-        const checked = new Set();
         for (let i = 0; i < nn; i++) {
             const q = cells[nb2[i]];
-            if (q < 0 || q === r || checked.has(q)) {
-                continue;
-            }
-            checked.add(q);
-            let hasOther = false;
-            for (let j = 0; j < cells.length && !hasOther; j++) {
-                if (cells[j] !== q) {
-                    continue;
-                }
-                const nn3 = neighborsOf(j, W, H, nb3);
-                for (let k = 0; k < nn3; k++) {
-                    if (cells[nb3[k]] === -1 && nb3[k] !== o) {
-                        hasOther = true;
-                        break;
-                    }
-                }
-            }
-            if (!hasOther) {
-                return true;
-            }
+            if (q >= 0 && q !== r && freeExits().get(q).size === 1) return true;
         }
         return false;
+    };
+
+    const sealedBy = path => {
+        const claimed = new Set(path), affected = new Set();
+        for (const cell of path) {
+            const count = neighborsOf(cell, W, H, nb2);
+            for (let j = 0; j < count; j++) {
+                const owner = cells[nb2[j]];
+                if (owner >= 0 && owner !== r) affected.add(owner);
+            }
+        }
+        let sealed = -1;
+        for (const owner of affected) {
+            if (sealed >= 0 && owner > sealed) continue;
+            let preserved = false;
+            for (const cell of freeExits().get(owner)) {
+                if (!claimed.has(cell)) { preserved = true; break; }
+            }
+            if (!preserved) sealed = owner;
+        }
+        return sealed < 0 ? null : freeExits().get(sealed);
     };
 
     // seed pockets: free cells reserved as growth room around another room's
@@ -1170,7 +1658,7 @@ function carveFreePath(state, r, isTarget, mask, allowSeals = true) {
         return owner !== undefined && owner !== r;
     };
 
-    const bfs = (avoidSeals, avoidPockets) => {
+    const bfs = (avoidSeals, avoidPockets, reserved) => {
         const prev = new Int32Array(cells.length).fill(-2);
         const queue = [];
         for (let i = 0; i < cells.length; i++) {
@@ -1188,14 +1676,16 @@ function carveFreePath(state, r, isTarget, mask, allowSeals = true) {
                     continue;
                 }
                 if (isTarget(o)) {
+                    const path = [];
                     let p = cur;
                     while (p !== -1 && cells[p] === -1) {
-                        cells[p] = r;
+                        path.push(p);
                         p = prev[p];
                     }
-                    return true;
+                    return path;
                 }
                 if (cells[o] === -1 && (!mask || mask.has(o))
+                    && !reserved?.has(o) && cellLegalForRoom(state, o, state.rooms[r])
                     && !(avoidSeals && sealsSomeRoom(o))
                     && !(avoidPockets && inForeignPocket(o))) {
                     prev[o] = cur;
@@ -1203,10 +1693,36 @@ function carveFreePath(state, r, isTarget, mask, allowSeals = true) {
                 }
             }
         }
-        return false;
+        return null;
     };
 
-    return bfs(true, true) || bfs(true, false) || (allowSeals && bfs(false, false));
+    const commit = path => { for (const cell of path) cells[cell] = r; };
+    const guarded = avoidPockets => {
+        const pending = [new Set()], seen = new Set([""]);
+        for (let attempt = 0; attempt < pending.length; attempt++) {
+            const reserved = pending[attempt];
+            const path = bfs(true, avoidPockets, reserved);
+            if (!path) continue;
+            const conflict = sealedBy(path);
+            if (!conflict) { commit(path); return true; }
+            // Reserve a consumed exit and rerun the ordered BFS. A new prefix
+            // can still reach the same tail; rejecting just that tail cannot.
+            for (const cell of conflict) {
+                if (pending.length >= MAX_GUARDED_ROUTE_SEARCHES) break;
+                const next = new Set(reserved);
+                next.add(cell);
+                const key = [...next].sort((a, b) => a - b).join(",");
+                if (!seen.has(key)) { seen.add(key); pending.push(next); }
+            }
+        }
+        return false;
+    };
+    if (guarded(true) || (state.seedPockets?.size && guarded(false))) return true;
+    if (allowSeals) {
+        const path = bfs(false, false, null);
+        if (path) { commit(path); return true; }
+    }
+    return false;
 }
 
 function dumpCoarse(state, label) {
@@ -1235,19 +1751,22 @@ function computeAnchors(rooms, hubSet, W, H) {
         if (!needsHub) {
             continue;
         }
-        const at = room.rules.find(c => c.kind === "at" && c.required && c.dirs.some(d => d !== "edge"));
-        if (!at) {
-            continue;
-        }
         let x = Math.floor(W / 2);
         let y = Math.floor(H / 2);
-        for (const d of at.dirs) {
-            if (d === "west") x = 0;
-            if (d === "east") x = W - 1;
-            if (d === "north") y = 0;
-            if (d === "south") y = H - 1;
+        let directional = false;
+        // Separate compatible clauses reserve the same corner as a combined
+        // clause. Opposing pins still guide extent, with the last pin per axis.
+        for (const rule of room.rules) {
+            if (rule.kind !== "at" || !rule.required) continue;
+            for (const d of rule.dirs) {
+                directional ||= d !== "edge";
+                if (d === "west") x = 0;
+                if (d === "east") x = W - 1;
+                if (d === "north") y = 0;
+                if (d === "south") y = H - 1;
+            }
         }
-        anchors.push({ cell: y * W + x, reach: Math.max(1, Math.round(Math.sqrt(room.quota))) });
+        if (directional) anchors.push({ cell: y * W + x, reach: Math.max(1, Math.round(Math.sqrt(room.quota))) });
     }
     return anchors;
 }
@@ -1303,7 +1822,30 @@ function nearestCellOfRoom(state, fromIdx, roomIdx) {
     return best;
 }
 
-function growthCellScore(idx, room, state, stats, rng, extAdj) {
+// These facts belong to one room's frontier on one unchanged board. Keep the
+// authored operands for verdicts; an impossible alternative supplies no cue.
+function growthConnectionDemand(c, room, stats, extAdj) {
+    if (c.src && ruleSatisfied(c.src, stats, extAdj)) return null;
+    const targets = c.targets.filter(t => t !== room.index);
+    const exterior = (c.externalTargets || []).filter(name => suppliedRegion(extAdj, name)?.size > 0);
+    const need = targets.filter(t => {
+        const len = stats.sharedLen(room.index, t);
+        const cwl = c.src ? constructionCwl(c.src, room.index) : constructionCwl(c, t);
+        return !(len > 0 && (cwl === 0 || cwl - len <= 1e-6));
+    });
+    const needExt = exterior.filter(name => !extAdjTouches(stats, room.index, name, extAdj, c.cwl));
+    if (c.any && (need.length < targets.length || needExt.length < exterior.length)) return null;
+    return c.any && needExt.length
+        ? { need: [], needExt: needExt.slice(0, 1) }
+        : { need, needExt };
+}
+
+function prepareGrowthGuidance(room, stats, extAdj) {
+    return room.rules.map(c => ((c.kind === "connect" && c.required) || c.kind === "pull")
+        ? growthConnectionDemand(c, room, stats, extAdj) : null);
+}
+
+function growthCellScore(idx, room, state, stats, rng, extAdj, guidance = null) {
     const { W, H, cells, cellW, cellH } = state;
     let s = rng() * 0.5;
 
@@ -1317,32 +1859,26 @@ function growthCellScore(idx, room, state, stats, rng, extAdj) {
     }
     s += same * G_COMPACT;
 
-    for (const c of room.rules) {
+    for (let ruleIndex = 0; ruleIndex < room.rules.length; ruleIndex++) {
+        const c = room.rules[ruleIndex];
         const w = Math.min(c.weight, G_WEIGHT_CAP);
         if ((c.kind === "connect" && c.required) || c.kind === "pull") {
-            if (c.src && ruleSatisfied(c.src, state, stats, extAdj)) {
-                continue;
-            }
+            const demand = guidance ? guidance[ruleIndex] : growthConnectionDemand(c, room, stats, extAdj);
+            if (!demand) continue;
             const strength = c.strength ?? 1;
-            const lenOk = t => {
-                const len = stats.sharedLen(room.index, t);
-                return len > 0 && (c.cwl === 0 || len >= c.cwl - 1e-6);
-            };
-            let need = c.targets.filter(t => !lenOk(t));
-            let needExt = (c.externalTargets || []).filter(n => !extAdjTouches(state, stats, room.index, n, extAdj, c.cwl));
-            if (c.any) {
-                const satisfied = need.length < c.targets.length || needExt.length < (c.externalTargets || []).length;
-                if (satisfied) {
-                    need = [];
-                    needExt = [];
-                } else if (needExt.length) {
-                    // children usually connect outward: prefer the external target
-                    need = [];
-                    needExt = needExt.slice(0, 1);
-                } else {
-                    // aim at the nearest target only
-                    need = need.slice().sort((a, b) => nearestCellOfRoom(state, idx, a) - nearestCellOfRoom(state, idx, b)).slice(0, 1);
+            let need = demand.need;
+            let nearestDistance;
+            if (c.any && need.length > 1) {
+                let nearest = need[0];
+                nearestDistance = Infinity;
+                for (const target of need) {
+                    const distance = nearestCellOfRoom(state, idx, target);
+                    if (distance < nearestDistance) {
+                        nearest = target;
+                        nearestDistance = distance;
+                    }
                 }
+                need = [nearest];
             }
             for (const t of need) {
                 let adj = false;
@@ -1354,14 +1890,14 @@ function growthCellScore(idx, room, state, stats, rng, extAdj) {
                 if (adj) {
                     s += G_CONNECT_ADJ * strength;
                 } else {
-                    const d = nearestCellOfRoom(state, idx, t);
+                    const d = nearestDistance ?? nearestCellOfRoom(state, idx, t);
                     if (d < Infinity) {
                         s -= d * G_CONNECT_DIST * strength;
                     }
                 }
             }
-            for (const name of needExt) {
-                const set = extAdj?.[name];
+            for (const name of demand.needExt) {
+                const set = suppliedRegion(extAdj, name);
                 if (!set) {
                     continue;
                 }
@@ -1425,6 +1961,90 @@ function growthCellScore(idx, room, state, stats, rng, extAdj) {
     return s;
 }
 
+// Fill a stalled mask through legal absorbers, then forced growth. Return
+// the remaining free count, or -1 when no eligible neighbor can complete it.
+function absorbStalledCells(state, mask, absorbIdxs, sizes, free) {
+    const { W, H, cells, rooms } = state;
+    const nb = [0, 0, 0, 0];
+    // A standby absorber can reach a legal frontier that the scored
+    // group cannot. Exhaust those moves before forcing any claim.
+    const allowed = new Set(absorbIdxs);
+    const chooseAbsorber = (idx, legalOnly) => {
+        const nn = neighborsOf(idx, W, H, nb);
+        let best = -1;
+        let bestKey = -Infinity;
+        for (let i = 0; i < nn; i++) {
+            const o = cells[nb[i]];
+            if (o < 0 || !allowed.has(o)
+                || (legalOnly && !cellLegalForRoom(state, idx, rooms[o]))) {
+                continue;
+            }
+            const k = rooms[o].quota - sizes[o];
+            if (k > bestKey) {
+                bestKey = k;
+                best = o;
+            }
+        }
+        return best;
+    };
+    const pending = [];
+    const queued = new Uint8Array(cells.length);
+    for (const idx of mask) {
+        if (cells[idx] === -1) {
+            pending.push(idx);
+            queued[idx] = 1;
+        }
+    }
+    for (let next = 0; next < pending.length; next++) {
+        const idx = pending[next];
+        queued[idx] = 0;
+        if (cells[idx] !== -1) continue;
+        const best = chooseAbsorber(idx, true);
+        if (best >= 0) {
+            cells[idx] = best;
+            sizes[best]++;
+            free--;
+            const nn = neighborsOf(idx, W, H, nb);
+            for (let i = 0; i < nn; i++) {
+                const neighbor = nb[i];
+                if (cells[neighbor] === -1 && mask.has(neighbor) && !queued[neighbor]) {
+                    pending.push(neighbor);
+                    queued[neighbor] = 1;
+                }
+            }
+        }
+    }
+    if (free === 0) return 0;
+
+    // No legal absorber can advance. Force adjacent claims in mask
+    // order until a new legal frontier needs normal growth again.
+    let forced = false;
+    for (const idx of mask) {
+        if (cells[idx] !== -1) continue;
+        const best = chooseAbsorber(idx, false);
+        if (best >= 0) {
+            cells[idx] = best;
+            sizes[best]++;
+            free--;
+            forced = true;
+            // Only this owner gained adjacency. Without a legal free
+            // neighbor, another full stats/scoring pass cannot move.
+            const nn = neighborsOf(idx, W, H, nb);
+            let opened = false;
+            for (let i = 0; i < nn; i++) {
+                const neighbor = nb[i];
+                if (cells[neighbor] === -1 && mask.has(neighbor)
+                    && cellLegalForRoom(state, neighbor, rooms[best])) {
+                    opened = true;
+                    break;
+                }
+            }
+            if (opened) break;
+        }
+    }
+    return forced ? free : -1;
+}
+
 // Grow regions from seeds until the mask is full. mask = Set of growable cells
 // (whole grid for the outer solve, the parent region for inside blocks).
 // toQuota stops each room at its quota (hub stage: leave space for the rest);
@@ -1468,8 +2088,9 @@ function growRegions(state, roomIdxs, seeds, mask, rng, extAdj, toQuota = false,
             // frontier: free masked cells adjacent to r
             let bestIdx = -1;
             let bestScore = -Infinity;
+            let guidance;
             for (const idx of mask) {
-                if (cells[idx] !== -1 || !cellLegalForRoom(state, idx, rooms[r])) {
+                if (cells[idx] !== -1) {
                     continue;
                 }
                 const nn = neighborsOf(idx, W, H, nb);
@@ -1480,10 +2101,11 @@ function growRegions(state, roomIdxs, seeds, mask, rng, extAdj, toQuota = false,
                         break;
                     }
                 }
-                if (!adj) {
+                if (!adj || !cellLegalForRoom(state, idx, rooms[r])) {
                     continue;
                 }
-                const s = growthCellScore(idx, rooms[r], state, stats, rng, extAdj);
+                if (!guidance) guidance = prepareGrowthGuidance(rooms[r], stats, extAdj);
+                const s = growthCellScore(idx, rooms[r], state, stats, rng, extAdj, guidance);
                 if (s > bestScore) {
                     bestScore = s;
                     bestIdx = idx;
@@ -1502,38 +2124,8 @@ function growRegions(state, roomIdxs, seeds, mask, rng, extAdj, toQuota = false,
                 // hub stage: nothing left to grow legally, quotas are advisory
                 return true;
             }
-            // hard rules block everyone: force-assign remaining cells to any
-            // adjacent absorb-allowed room, preferring legal + max deficit
-            const stats2 = collectStats(state);
-            let changed = false;
-            for (const idx of mask) {
-                if (cells[idx] !== -1) {
-                    continue;
-                }
-                const nn = neighborsOf(idx, W, H, nb);
-                let best = -1;
-                let bestKey = -Infinity;
-                for (let i = 0; i < nn; i++) {
-                    const o = cells[nb[i]];
-                    if (o < 0 || !absorbIdxs.includes(o)) {
-                        continue;
-                    }
-                    const legal = cellLegalForRoom(state, idx, rooms[o]) ? 1000 : 0;
-                    const k = legal + (rooms[o].quota - stats2.sizes[o]);
-                    if (k > bestKey) {
-                        bestKey = k;
-                        best = o;
-                    }
-                }
-                if (best >= 0) {
-                    cells[idx] = best;
-                    free--;
-                    changed = true;
-                }
-            }
-            if (!changed) {
-                return false;
-            }
+            free = absorbStalledCells(state, mask, absorbIdxs, stats.sizes, free);
+            if (free < 0) return false;
         }
     }
     return true;
@@ -1545,42 +2137,43 @@ function growRegions(state, roomIdxs, seeds, mask, rng, extAdj, toQuota = false,
 
 function regionStaysConnected(state, roomIdx, removeIdx) {
     const { W, H, cells } = state;
-    const members = [];
+    let members = 0;
+    let start = -1;
     for (let i = 0; i < cells.length; i++) {
         if (cells[i] === roomIdx && i !== removeIdx) {
-            members.push(i);
+            members++;
+            if (start < 0) start = i;
         }
     }
-    if (members.length === 0) {
+    if (members === 0) {
         return false;
     }
-    const memberSet = new Set(members);
-    const seen = new Set([members[0]]);
-    const queue = [members[0]];
+    const seen = new Set([start]);
+    const queue = [start];
     const nb = [0, 0, 0, 0];
     while (queue.length) {
         const cur = queue.pop();
         const nn = neighborsOf(cur, W, H, nb);
         for (let i = 0; i < nn; i++) {
             const o = nb[i];
-            if (memberSet.has(o) && !seen.has(o)) {
+            if (o !== removeIdx && cells[o] === roomIdx && !seen.has(o)) {
                 seen.add(o);
                 queue.push(o);
             }
         }
     }
-    return seen.size === members.length;
+    return seen.size === members;
 }
 
-// Transfer cell idx to room r if the donor stays connected and no required
-// rule of donor/receiver becomes violated. mask (when given) restricts which
+// Transfer cell idx to room r if the donor stays connected and every satisfied
+// rule whose logical operands change stays satisfied. mask restricts which
 // cells may change owner — inside-block repair must stay in the parent region.
-function tryTransfer(state, idx, r, extAdj, mask, context) {
+function tryTransfer(state, idx, r, extAdj, mask, context, ruleList) {
     const donor = state.cells[idx];
     if (donor === r || donor < 0) {
         return false;
     }
-    if (mask && !mask.has(idx)) {
+    if (mask && (!mask.has(idx) || state.rooms[donor].parent !== state.rooms[r].parent)) {
         return false;
     }
     if (!cellLegalForRoom(state, idx, state.rooms[r])) {
@@ -1592,16 +2185,23 @@ function tryTransfer(state, idx, r, extAdj, mask, context) {
 
     // no-regression: only rules that were satisfied before must stay satisfied
     // (rules mid-repair are legitimately unsatisfied on intermediate steps)
-    const rules = context?.rules || requiredRules(state.rooms);
+    const rules = ruleList || context?.rules || requiredRules(state.rooms);
+    const before = context?.stats || collectStats(state);
+    const geometry = before.regions();
     const pairKey = donor < r ? donor * state.rooms.length + r : r * state.rooms.length + donor;
     let affected = context?.affectedRules.get(pairKey);
     if (!affected) {
-        affected = rules.filter(c =>
-            c.subject === donor || c.subject === r ||
-            (c.targets || []).includes(donor) || (c.targets || []).includes(r));
+        const changes = id => geometry.contains(id, donor) !== geometry.contains(id, r);
+        affected = rules.filter(c => changes(c.subject) || c.targets?.some(changes)
+            || c.externalTargets?.some(name => changes(geometry.externalId(c.subject, name))));
         context?.affectedRules.set(pairKey, affected);
     }
-    const before = context?.stats || collectStats(state);
+    const satisfiedOn = (rule, stats) => {
+        // A sibling-scope construction map is valid only for its own rules.
+        // Every third-party operand is bound in its declaring scope on this board.
+        const supplied = state.rooms[rule.subject].parent === state.rooms[r].parent ? extAdj : undefined;
+        return ruleSatisfied(rule, stats, supplied, !!geometry.isParent(rule.subject));
+    };
     const satBefore = affected.map(c => {
         if (context?.satisfaction.has(c)) {
             return context.satisfaction.get(c);
@@ -1609,17 +2209,17 @@ function tryTransfer(state, idx, r, extAdj, mask, context) {
         if (context?.initialSatisfaction?.has(c)) {
             return context.initialSatisfaction.get(c);
         }
-        const satisfied = ruleSatisfied(c, state, before, extAdj);
+        const satisfied = satisfiedOn(c, before);
         context?.initialSatisfaction?.set(c, satisfied);
         return satisfied;
     });
 
     state.cells[idx] = r;
     const after = collectStats(state);
-    const satAfter = context ? affected.map(c => ruleSatisfied(c, state, after, extAdj)) : null;
+    const satAfter = context ? affected.map(c => satisfiedOn(c, after)) : null;
     const broken = context
         ? satAfter.some((satisfied, i) => satBefore[i] && !satisfied)
-        : affected.some((c, i) => satBefore[i] && !ruleSatisfied(c, state, after, extAdj));
+        : affected.some((c, i) => satBefore[i] && !satisfiedOn(c, after));
     if (broken) {
         state.cells[idx] = donor;
         return false;
@@ -1634,7 +2234,7 @@ function tryTransfer(state, idx, r, extAdj, mask, context) {
 // Shortest cell path from region a to any cell matching isTarget (BFS,
 // 4-neighbor). Returns the intermediate cell indices (owned by other rooms)
 // or null when unreachable.
-function pathBetweenRegions(state, a, isTarget, mask) {
+function pathBetweenRegions(state, a, isTarget, mask, canTraverse) {
     const { W, H, cells } = state;
     const prev = new Int32Array(cells.length).fill(-2);
     const queue = [];
@@ -1666,7 +2266,7 @@ function pathBetweenRegions(state, a, isTarget, mask) {
                 }
                 return path.reverse();
             }
-            if (cells[o] >= 0) {
+            if (cells[o] >= 0 && (!canTraverse || canTraverse(o))) {
                 queue.push(o);
             }
         }
@@ -1689,7 +2289,7 @@ function runToPredicate(state, r, isTarget) {
 // holds. Among candidates, prefer the one that most extends the longest
 // straight run over one that only piles onto a corner-wrapped sum — a
 // corner contact can sum to cwl while no single segment is door-wide.
-function widenContact(state, r, isTarget, extAdj, mask) {
+function widenContact(state, r, isTarget, extAdj, mask, allowTargetCells = false) {
     const { W, H, cells } = state;
     const nb = [0, 0, 0, 0];
     const candidates = [];
@@ -1722,13 +2322,39 @@ function widenContact(state, r, isTarget, extAdj, mask) {
             return true;
         }
     }
+    // A two-room partition has no third-party donor. Only a local target can
+    // give up cells; an exterior footprint remains immutable to this scope.
+    if (allowTargetCells) {
+        const currentRun = runToPredicate(state, r, isTarget);
+        const targetCells = [];
+        for (let idx = 0; idx < cells.length; idx++) {
+            const owner = cells[idx];
+            if (owner < 0 || owner === r || !isTarget(idx)) continue;
+            const nn = neighborsOf(idx, W, H, nb);
+            let touching = false;
+            for (let i = 0; i < nn; i++) if (cells[nb[i]] === r) touching = true;
+            if (!touching) continue;
+            cells[idx] = r;
+            const run = runToPredicate(state, r, isTarget);
+            cells[idx] = owner;
+            if (run > currentRun) targetCells.push({ idx, run });
+        }
+        targetCells.sort((a, b) => b.run - a.run);
+        for (const { idx } of targetCells) {
+            if (tryTransfer(state, idx, r, extAdj, mask)) return true;
+        }
+    }
     return false;
 }
 
-function repair(state, extAdj, mask) {
+function repair(state, extAdj, mask, roomIdxs) {
     const nb = [0, 0, 0, 0];
+    // Actionable subjects belong to the scope. tryTransfer still protects
+    // satisfied requirements from the full registry across each proposed move.
+    const rules = requiredRules(roomIdxs ? roomIdxs.map(idx => state.rooms[idx]) : state.rooms);
     for (let round = 0; round < 12; round++) {
-        const unsat = unsatisfiedRequired(state, extAdj);
+        const before = collectStats(state);
+        const unsat = rules.filter(rule => !ruleSatisfied(rule, before, extAdj));
         if (!unsat.length) {
             return;
         }
@@ -1740,63 +2366,82 @@ function repair(state, extAdj, mask) {
             if (c.kind === "connect") {
                 const stats = collectStats(state);
                 const cells = state.cells;
+                if (c.any && ruleSatisfied(c, stats, extAdj)) continue;
                 // repair's "done" target is the same straight-run measure as
                 // ruleSatisfied, else it could declare victory on a contact
                 // that sums to cwl but wraps a corner with no door-wide run
-                const lenOk = t => {
-                    if (stats.sharedLen(r, t) === 0) return false;
-                    if (c.cwl === 0) return true;
-                    return stats.straightRun(r, t) * state.cellW >= c.cwl - 1e-6;
-                };
-                const extOk = n => extAdjTouches(state, stats, r, n, extAdj, c.cwl);
+                const lenOk = t => stats.regions().pair("connect", r, t, constructionCwl(c, t));
+                const extOk = n => extAdjTouches(stats, r, n, extAdj, c.cwl);
 
-                let missing = c.targets.filter(t => !lenOk(t)).map(t => ({
+                const missing = c.targets.filter(t => t !== r && !lenOk(t)).map(t => ({
                     isTarget: i => cells[i] === t,
                     touching: stats.sharedLen(r, t) > 0,
+                    local: true,
                 }));
-                let missingExt = (c.externalTargets || []).filter(n => !extOk(n)).map(n => {
-                    const set = extAdj?.[n];
-                    return set && {
+                const missingExt = (c.externalTargets || []).filter(n => !extOk(n)).map(n => {
+                    const set = suppliedRegion(extAdj, n);
+                    return set?.size && {
                         isTarget: i => set.has(i),
-                        touching: extAdjTouches(state, stats, r, n, extAdj, 0),
+                        touching: extAdjTouches(stats, r, n, extAdj, 0),
                     };
                 }).filter(Boolean);
 
+                const options = [...missing, ...missingExt];
+                const legality = new Uint8Array(32);
+                const legalIntermediate = idx => {
+                    // This predicate depends only on walls and a hub's anchor
+                    // reservation, not the current owners. Reuse its at most
+                    // 32 answers instead of rescanning rules for every route.
+                    const x = idx % state.W, y = Math.floor(idx / state.W);
+                    const key = (y === 0 ? 1 : 0) | (y === state.H - 1 ? 2 : 0)
+                        | (x === 0 ? 4 : 0) | (x === state.W - 1 ? 8 : 0)
+                        | (state.rooms[r].isHub && state.anchorCells?.has(idx) ? 16 : 0);
+                    if (!legality[key]) legality[key] = cellLegalForRoom(state, idx, state.rooms[r]) ? 1 : 2;
+                    return legality[key] === 1;
+                };
+                const repairPath = (option, current = collectStats(state)) => {
+                    // A singleton cannot donate an intermediate cell. A
+                    // terminal is recognized before applying this filter.
+                    return pathBetweenRegions(state, r, option.isTarget, mask,
+                        idx => current.sizes[cells[idx]] > 1 && legalIntermediate(idx));
+                };
                 if (c.any) {
-                    if (missing.length < c.targets.length || missingExt.length < (c.externalTargets || []).length) {
-                        missing = [];
-                        missingExt = [];
-                    } else {
-                        // fix the cheapest single option: touching beats distant
-                        const all = [...missing, ...missingExt].sort((a, b) => (b.touching - a.touching) ||
-                            ((pathBetweenRegions(state, r, a.isTarget, mask)?.length ?? 99) - (pathBetweenRegions(state, r, b.isTarget, mask)?.length ?? 99)));
-                        missing = all.slice(0, 1);
-                        missingExt = [];
-                    }
+                    options.sort((a, b) => b.touching - a.touching);
                 }
 
-                for (const m of [...missing, ...missingExt]) {
+                let rankedSeparated = false;
+                for (let option = 0; option < options.length; option++) {
+                    if (c.any && !options[option].touching && !rankedSeparated && options.length - option > 1) {
+                        // Touching options get the first chance to make
+                        // progress. Rank the remainder only if they all stall.
+                        // Retain scalar keys, not O(targets × cells) paths.
+                        const separated = options.slice(option);
+                        for (const m of separated) m.distance = repairPath(m, stats)?.length ?? cells.length + 1;
+                        separated.sort((a, b) => a.distance - b.distance);
+                        for (let i = 0; i < separated.length; i++) options[option + i] = separated[i];
+                        rankedSeparated = true;
+                    }
+                    const m = options[option];
+                    let moved = false;
                     if (m.touching) {
-                        if (widenContact(state, r, m.isTarget, extAdj, mask)) {
-                            progressed = true;
-                        }
-                        continue;
-                    }
-                    const path = pathBetweenRegions(state, r, m.isTarget, mask);
-                    if (!path) {
-                        continue;
-                    }
-                    for (const idx of path) {
-                        if (tryTransfer(state, idx, r, extAdj, mask)) {
-                            progressed = true;
-                        } else {
-                            break;
+                        moved = widenContact(state, r, m.isTarget, extAdj, mask, m.local);
+                    } else {
+                        if (c.any && m.distance === cells.length + 1) continue;
+                        const path = c.any ? repairPath(m, stats) : repairPath(m);
+                        if (!path) continue;
+                        for (const idx of path) {
+                            if (!tryTransfer(state, idx, r, extAdj, mask)) break;
+                            moved = true;
+                            if (c.any && ruleSatisfied(c, collectStats(state), extAdj)) break;
                         }
                     }
+                    progressed ||= moved;
+                    if (c.any && moved) break;
                 }
             } else if (c.kind === "at") {
                 // pull the room onto the wall: wall cell adjacent to the region
                 for (const d of c.dirs) {
+                    if (touchesWall(collectStats(state).walls[r], d)) continue;
                     for (let idx = 0; idx < state.cells.length; idx++) {
                         if (!onWall(idx, d, state.W, state.H) || state.cells[idx] === r) {
                             continue;
@@ -1884,6 +2529,10 @@ function claimCell(state, idx, r, extAdj, mask, context) {
         cells[idx] = r;
         if (context) {
             context.stats = null;
+            context.satisfaction.clear();
+            // Other strip candidates still share the unmodified baseline.
+            // This candidate must neither read nor populate its verdicts.
+            context.initialSatisfaction = undefined;
         }
         return true;
     }
@@ -2004,81 +2653,267 @@ function rectifyRoom(state, r, extAdj, mask, roomIdxs) {
     return isRectangle(state, r);
 }
 
-// Multi-pass: a later room's peel can re-ragged an earlier room, so sweep
-// until every rect room is rectangular or the pass budget runs out. Rooms
-// that stay ragged are paid for via W_RECT in softCost.
+// A later room can rag an earlier rectangle. Retain the best hard
+// outcome after each completed room, including a result inside a sweep that
+// later cycles. Equal hard outcomes retain the ordinary final board.
 function rectify(state, roomIdxs, extAdj, mask) {
     const rooms = state.rooms;
     const rectIdxs = roomIdxs.filter(r => rooms[r].rect);
     if (!rectIdxs.length) {
         return;
     }
+    if (rectIdxs.every(r => isRectangle(state, r))) return;
     const order = rectIdxs.slice().sort((a, b) =>
         (constraintHardness(rooms[b]) - constraintHardness(rooms[a])) ||
         (rooms[b].quota - rooms[a].quota));
+    // Transfers preserve their satisfied construction verdicts. An inflated
+    // construction width can still be false while the authored door is true.
+    // Track that native outcome as well as mandatory rectangles.
+    const trackHard = rooms.some(room => room.shapeRequired || room.rules.some(widenedDoor))
+        || (state.cells.includes(-1) && rooms.some(room => room.rules.some(rule => rule.required)));
+    const activeIdxs = trackHard ? [...new Set(state.cells)].filter(i => i >= 0) : [];
+    const externalScopes = extAdj ? new Set(roomIdxs.map(i => rooms[i].parent)) : undefined;
+    let currentStats = trackHard ? collectStats(state) : null;
+    const countHard = stats => {
+        const { failedRules, failedShapes } = deliveredRequirements(state, activeIdxs, stats, false, extAdj, externalScopes);
+        return { total: failedRules + failedShapes, shapes: failedShapes };
+    };
+    const betterHard = (a, b) => a.total < b.total || (a.total === b.total && a.shapes < b.shapes);
+    let currentHard = trackHard ? countHard(currentStats) : null;
+    let bestHard = currentHard;
+    let bestCells = trackHard ? state.cells.slice() : null;
 
     for (let pass = 0; pass < RECTIFY_PASSES; pass++) {
+        const before = state.cells.slice();
         for (const r of order) {
+            if (currentStats ? isRectangleInStats(currentStats, r) : isRectangle(state, r)) continue;
+            const beforeRoom = trackHard ? state.cells.slice() : null;
             rectifyRoom(state, r, extAdj, mask, roomIdxs);
+            if (trackHard && !state.cells.every((owner, i) => owner === beforeRoom[i])) {
+                currentStats = collectStats(state);
+                currentHard = countHard(currentStats);
+                if (betterHard(currentHard, bestHard)) {
+                    bestHard = currentHard;
+                    bestCells = state.cells.slice();
+                }
+            }
         }
-        if (rectIdxs.every(r => isRectangle(state, r))) {
-            return;
-        }
+        if (rectIdxs.every(r => isRectangle(state, r))
+            || state.cells.every((owner, i) => owner === before[i])) break;
     }
+    if (trackHard && betterHard(bestHard, currentHard)) state.cells.set(bestCells);
 }
 
-// Longest straight contiguous run (cm) of room r's boundary shared with hub
-// cells. A parent whose children each need cwl of hub contact through its
-// border needs one straight frontage — a corner-wrapped sum of the same total
-// length is NOT partitionable into per-child straight door segments.
-function straightHubRun(state, r, out) {
-    const { cells, rooms } = state;
-    const isHub = i => cells[i] >= 0 && rooms[cells[i]].isHub;
-    const run = longestAxisRun(state, (i, j) =>
-        (cells[i] === r && isHub(j)) || (cells[j] === r && isHub(i)), out);
-    return run * state.cellW;
+// The stripe guide measures a single straight facade on the child's eligible
+// exterior rooms. Count edges on the actual physical axis, even off-square.
+function straightFrontageRun(state, r, targets, axes = {}, bounds = undefined) {
+    const { cells } = state;
+    const exterior = i => {
+        // An exterior sibling may already have handed its cells to descendants.
+        for (let owner = cells[i]; owner >= 0 && owner !== r; owner = state.rooms[owner].parent) {
+            if (targets.has(owner)) return true;
+        }
+        return false;
+    };
+    longestAxisRun(state, (i, j) =>
+        (cells[i] === r && exterior(j)) || (cells[j] === r && exterior(i)), axes, bounds);
+    return Math.max(axes.vRun * state.cellH, axes.hRun * state.cellW);
 }
 
-// Shortfall (cm) against the SUFFICIENT frontage condition for a parent whose
-// inside-children each need their own straight door onto the hub:
-//
-//     run >= (1 - largestChildShare) * sideLen + cwl
-//
-// where sideLen is the parent side the frontage lies on — the side the
-// children are sliced along. The children's stripes partition that side
-// proportionally to their quotas, so the frontage must reach every stripe:
-// even the largest child's stripe can sit entirely off a shorter run. The
-// demand `childCount * cwl` (extKidNeed) is generally weaker and lets the
-// coarse plan hand the inside solve a geometrically unsolvable parent shape,
-// which no inside-solve arrangement can rescue. Positive means doomed.
-function frontageShortfall(state, r) {
+// Proportional stripes can reach the same straight facade when it spans
+// (1 - largestChildShare) * sideLength + cwl. Other child partitions may
+// use separate sides or different exteriors, so this is only a preference.
+function frontageShortfall(state, r, guide, axes = undefined, measuredBox = undefined, weight = 1) {
     const room = state.rooms[r];
-    if (!room.extKidNeed || !room.extKidCwl || !(room.extKidTopShare > 0)) {
-        return 0;
-    }
-    const axis = {};
-    straightHubRun(state, r, axis);
-    const ext = roomExtent(state, r);
-    if (!ext.size) {
-        return 0;
-    }
-
-    // the children may slice along either axis, so the parent is doomed only
-    // if BOTH slicing directions fail their own frontage run
-    const shortV = axisShortfall(room, axis.vRun * state.cellW, (ext.y1 - ext.y0 + 1) * state.cellW);
-    const shortH = axisShortfall(room, axis.hRun * state.cellW, (ext.x1 - ext.x0 + 1) * state.cellW);
-    return Math.min(shortV, shortH);
-}
-
-function axisShortfall(room, run, sideLen) {
-    return Math.max(0, (1 - room.extKidTopShare) * sideLen + room.extKidCwl - run);
+    if (!guide) return 0;
+    const topShare = room.extKidTopShare;
+    if (!(topShare > 0)) return 0;
+    const ext = measuredBox || roomExtent(state, r);
+    if (ext.x0 > ext.x1) return 0;
+    const axis = axes || {};
+    if (!axes) straightFrontageRun(state, r, guide.targets, axis, ext);
+    const vertical = frontageReachAxis(ext.y1 - ext.y0 + 1, state.cellH, axis.vRun, topShare, guide.cwl, weight);
+    const horizontal = frontageReachAxis(ext.x1 - ext.x0 + 1, state.cellW, axis.hRun, topShare, guide.cwl, weight);
+    return Math.min(vertical, horizontal);
 }
 
 // =============================================================================
 // Soft cost
 // =============================================================================
 
-function softCost(state, roomIdxs, extAdj, breakdown) {
+const FRONTAGE_UNIT = 1n << 1074n;
+
+// Keep ordinary sums until an addition loses information. FastTwoSum's
+// residual test identifies that first addition; its prefix is still exact.
+// This temporary map never escapes preparation. Only affected guides retain
+// their exact positive sum as a serializable hexadecimal string.
+function addFrontageDemand(guide, width, exactNeeds) {
+    const previous = guide.need;
+    const need = previous + width;
+    const exact = exactNeeds.get(guide);
+    if (!Number.isFinite(width)) exactNeeds.delete(guide);
+    else if (exact !== undefined) exactNeeds.set(guide, exact + limitUnits(width));
+    else if (Number.isFinite(previous) && need - Math.max(previous, width) !== Math.min(previous, width)) {
+        exactNeeds.set(guide, limitUnits(previous) + limitUnits(width));
+    }
+    guide.need = need;
+}
+
+function greaterFrontageDemand(candidate, incumbent) {
+    const need = candidate?.need ?? 0, previous = incumbent?.need ?? 0;
+    const exact = candidate?.needUnits, otherExact = incumbent?.needUnits;
+    if (exact === undefined && otherExact === undefined) return need > previous;
+    if (need === Infinity && exact === undefined) return previous !== Infinity || otherExact !== undefined;
+    if (previous === Infinity && otherExact === undefined) return false;
+    return (exact === undefined ? limitUnits(need) : BigInt(exact))
+        > (otherExact === undefined ? limitUnits(previous) : BigInt(otherExact));
+}
+
+// Round one nonnegative binary fraction, including subnormal results. This
+// avoids converting a large integer before its final power-of-two divisor.
+function frontageBinaryValue(units, fractionBits) {
+    if (units <= 0n) return 0;
+    const shift = Math.max(0, units.toString(2).length - 53, fractionBits - 1074);
+    let significant = units >> BigInt(shift);
+    if (shift) {
+        const remainder = units - (significant << BigInt(shift));
+        const halfway = 1n << BigInt(shift - 1);
+        if (remainder > halfway || (remainder === halfway && (significant & 1n))) significant++;
+    }
+    return Number(significant) * 2 ** (shift - fractionBits);
+}
+
+/** @param {bigint} numerator @param {bigint} denominator */
+function frontageRatioValue(numerator, denominator) {
+    if (numerator <= 0n) return 0;
+    let exponent = denominator.toString(2).length - numerator.toString(2).length;
+    if ((numerator << BigInt(exponent)) < denominator) exponent++;
+    const shift = Math.min(1074, exponent + 52);
+    if (shift >= 0) numerator <<= BigInt(shift);
+    else denominator <<= BigInt(-shift);
+    let quotient = numerator / denominator;
+    const twiceRemainder = (numerator % denominator) * 2n;
+    if (twiceRemainder > denominator || (twiceRemainder === denominator && (quotient & 1n))) quotient++;
+    return Number(quotient) * 2 ** -shift;
+}
+
+function frontageReachAxis(span, pitch, run, topShare, width, weight) {
+    const side = span * pitch, portion = (1 - topShare) * side, covered = run * pitch;
+    const short = portion + width - covered;
+    const uncertainty = Math.max(Math.abs(portion), Math.abs(width), Math.abs(covered)) * (8 * Number.EPSILON);
+    const normal = (portion === 0 ? topShare === 1 : Math.abs(portion) >= 2 ** -1022)
+        && Math.abs(width) >= 2 ** -1022 && (covered === 0 ? run === 0 : Math.abs(covered) >= 2 ** -1022);
+    const ordinary = Math.max(0, short) * weight;
+    if (Number.isFinite(short) && normal && Math.abs(short) > uncertainty
+        && (short <= 0 || weight === 0 || Math.abs(ordinary) >= 2 ** -1022)) return ordinary;
+    if (!Number.isFinite(pitch) || !(pitch > 0) || !Number.isFinite(width) || width < 0
+        || !Number.isFinite(topShare) || topShare < 0 || topShare > 1 || !Number.isFinite(weight) || weight < 0
+        || !Number.isInteger(span) || span < 0 || !Number.isInteger(run) || run < 0) return Math.max(0, short) * weight;
+    // Preserve the original top-share operand as well as both physical lengths.
+    const share = FRONTAGE_UNIT - limitUnits(topShare);
+    const difference = (share * BigInt(span) - BigInt(run) * FRONTAGE_UNIT) * limitUnits(pitch)
+        + limitUnits(width) * FRONTAGE_UNIT;
+    return frontageBinaryValue(difference * limitUnits(weight), 3222);
+}
+
+function frontageSlotUnits(run, width) {
+    const units = limitUnits(run), step = limitUnits(width);
+    return units - units % step;
+}
+
+function frontageDemandCost(guide, run) {
+    const width = guide.cwl;
+    const count = Math.floor(run / width);
+    const slots = count === 0 ? 0 : count * width;
+    const difference = guide.need - slots;
+    const short = Math.max(0, difference);
+    const exact = guide.needUnits;
+    if (guide.need === Infinity && exact === undefined && Number.isFinite(run)) return Infinity;
+    const uncertainty = (guide.needError ?? 0) + Math.max(guide.need, slots) * (8 * Number.EPSILON);
+    const unsafeSlots = !Number.isSafeInteger(count) || !Number.isFinite(slots);
+    const close = Math.abs(difference) <= uncertainty;
+    if (Number.isFinite(run) && Number.isFinite(width) && width > 0
+        && ((exact !== undefined && (!Number.isFinite(guide.need) || guide.needError > 0)) || !Number.isFinite(slots)
+            || (close && (exact !== undefined || unsafeSlots)))) {
+        if (exact === undefined && !Number.isFinite(guide.need)) return short * W_FRONTAGE;
+        const need = exact === undefined ? limitUnits(guide.need) : BigInt(exact);
+        // Keep ordinary safe whole-slot counts. Unsafe/overflowing counts use
+        // the physical integer units; both keep coverage exact until weighting.
+        const covered = unsafeSlots ? frontageSlotUnits(run, width) : BigInt(count) * limitUnits(width);
+        return frontageBinaryValue((need - covered) * limitUnits(W_FRONTAGE), 2148);
+    }
+    return short * W_FRONTAGE;
+}
+
+function frontageConnectionCost(missing, need, weight) {
+    if (!Number.isFinite(weight)) return weight * W_CWL;
+    const numerator = missing * limitUnits(Math.abs(weight)) * BigInt(W_CWL);
+    return Math.sign(weight) * frontageRatioValue(numerator, need * FRONTAGE_UNIT);
+}
+
+const limitBits = new DataView(new ArrayBuffer(8));
+
+// A finite positive binary64 is an integer multiple of 2^-1074.
+function limitUnits(value) {
+    limitBits.setFloat64(0, value);
+    const bits = limitBits.getBigUint64(0);
+    const exponent = bits >> 52n;
+    const fraction = bits & ((1n << 52n) - 1n);
+    return exponent ? ((1n << 52n) + fraction) << (exponent - 1n) : fraction;
+}
+
+// An area floor compares count × pitch × height with the minimum. A side
+// ceiling compares span × pitch with the maximum. Keep the integer operands
+// for cases where a rounded physical product can hide the difference.
+function geometryLimitFraction(count, pitch, bound, height = undefined) {
+    const area = height !== undefined;
+    const actual = area ? count * pitch * height : count * pitch;
+    const delta = area ? bound - actual : actual - bound;
+    const uncertainty = Math.max(bound, actual) * (4 * Number.EPSILON);
+    if (Number.isFinite(actual) && actual >= 2 ** -1022
+        && Math.abs(delta) > uncertainty && Math.abs(delta - 1e-6) > uncertainty) {
+        return Math.max(0, delta) / (area ? bound : actual);
+    }
+
+    let measured = BigInt(count) * limitUnits(pitch);
+    let requested = limitUnits(bound);
+    if (area) {
+        measured *= limitUnits(height);
+        requested <<= 1074n; // area uses squared units
+    }
+    const difference = area ? requested - measured : measured - requested;
+    if (difference <= 0n) return 0;
+    const denominator = area ? requested : measured;
+    // Round the bounded fraction once, without converting an overflowing
+    // product or losing low bits to subtraction near the limit.
+    let exponent = denominator.toString(2).length - difference.toString(2).length;
+    if ((difference << BigInt(exponent)) < denominator) exponent++;
+    const shift = Math.min(1074, exponent + 52);
+    const scaled = difference << BigInt(shift);
+    let quotient = scaled / denominator;
+    const twiceRemainder = (scaled % denominator) * 2n;
+    if (twiceRemainder > denominator || (twiceRemainder === denominator && (quotient & 1n))) quotient++;
+    return Number(quotient) * 2 ** -shift;
+}
+
+function geometryLimitCost(room, size, box, state, note = undefined) {
+    let cost = 0;
+    if (room.areaMin > 0) {
+        const q = geometryLimitFraction(size, state.cellW, room.areaMin, state.cellH);
+        cost = W_AREA * (q + q * q);
+        note?.("areaMin", cost);
+    }
+    if (room.sideMax > 0) {
+        const x = geometryLimitFraction(box.x1 - box.x0 + 1, state.cellW, room.sideMax);
+        const y = geometryLimitFraction(box.y1 - box.y0 + 1, state.cellH, room.sideMax);
+        const sides = W_RATIO * (x + x * x) + W_RATIO * (y + y * y);
+        cost += sides;
+        note?.("sideMax", sides);
+    }
+    return cost;
+}
+
+function softCost(state, roomIdxs, extAdj, breakdown, delivered = false) {
     const { W, H, cellW, cellH, rooms } = state;
     const stats = collectStats(state);
     const diag = Math.hypot(W, H);
@@ -2131,23 +2966,24 @@ function softCost(state, roomIdxs, extAdj, breakdown) {
             note("empty", 100);
             continue;
         }
+        if (room.areaMin || room.sideMax) cost += geometryLimitCost(room, stats.sizes[r], b, state, note);
 
-        // parents of hub-connected children need ONE STRAIGHT hub frontage:
-        // a corner-wrapped contact of the same summed length satisfies the
-        // parent's cwl rule but cannot be partitioned into per-child straight
-        // door segments. Whole cwl slots only: a run just short of k*cwl
-        // fits k-1 doors. In softCost so refinement defends the run too.
-        if (room.extKidNeed && room.extKidCwl) {
-            const reachShort = frontageShortfall(state, r);
-            if (reachShort > 0) {
-                cost += reachShort * W_FRONTAGE_REACH;
-                note("frontage_reach:" + room.id, reachShort * W_FRONTAGE_REACH);
+        // The straight-stripe guide reserves whole cwl slots on a single run;
+        // a corner-wrapped sum cannot supply those particular straight slots.
+        // This is an advisory construction preference, separate from native
+        // authored door checks and other feasible child arrangements.
+        for (const guide of room.frontageGuides ?? []) {
+            const axis = {};
+            const run = straightFrontageRun(state, r, guide.targets, axis, b);
+            const reachCost = frontageShortfall(state, r, guide, axis, b, W_FRONTAGE_REACH);
+            if (reachCost > 0) {
+                cost += reachCost;
+                note("frontage_reach:" + room.id, reachCost);
             }
-            const slots = Math.floor(straightHubRun(state, r) / room.extKidCwl) * room.extKidCwl;
-            const short = Math.max(0, room.extKidNeed - slots);
-            if (short > 0) {
-                cost += short * W_FRONTAGE;
-                note("frontage:" + room.id, short * W_FRONTAGE);
+            const amount = frontageDemandCost(guide, run);
+            if (amount > 0) {
+                cost += amount;
+                note("frontage:" + room.id, amount);
             }
         }
         const bw = (b.x1 - b.x0 + 1) * cellW;
@@ -2180,61 +3016,112 @@ function softCost(state, roomIdxs, extAdj, breakdown) {
 
         for (const c of room.rules) {
             const w = Math.min(c.weight, G_WEIGHT_CAP);
-            const cen = stats.centroids[r];
             if (c.kind === "at" && !c.required) {
                 for (const d of c.dirs) {
-                    if (!(d === "edge" ? DIRS.some(k => stats.walls[r][k]) : stats.walls[r][d])) {
+                    if (!touchesWall(stats.walls[r], d)) {
                         cost += w * W_AT;
                         note("at:" + room.id, w * W_AT);
                     }
                 }
             } else if (c.kind === "not_at" && !c.required) {
-                const bad = c.dirs[0] === "edge" ? DIRS.some(k => stats.walls[r][k]) : c.dirs.some(d => stats.walls[r][d]);
+                const bad = c.dirs.some(d => touchesWall(stats.walls[r], d));
                 if (bad) {
                     cost += w * W_AT;
                     note("at:" + room.id, w * W_AT);
                 }
             } else if (c.kind === "enclosed" && !c.required) {
-                if (DIRS.some(k => stats.walls[r][k])) {
+                if (touchesWall(stats.walls[r], "edge")) {
                     cost += w * W_AT;
                     note("at:" + room.id, w * W_AT);
                 }
             } else if (c.kind === "close" || c.kind === "far") {
-                const ds = c.targets.map(t => {
-                    const o = stats.centroids[t];
-                    return Math.hypot(cen.x - o.x, cen.y - o.y) / diag;
-                });
-                if (!ds.length) {
-                    continue;
-                }
-                if (c.kind === "close") {
-                    const d = c.any ? Math.min(...ds) : ds.reduce((s, v) => s + v, 0) / ds.length;
-                    cost += d * w * W_CLOSE;
-                    note("close:" + room.id, d * w * W_CLOSE);
-                } else {
-                    const d = c.any ? Math.max(...ds) : ds.reduce((s, v) => s + v, 0) / ds.length;
-                    cost += (1 - d) * w * W_CLOSE;
-                    note("far:" + room.id, (1 - d) * w * W_CLOSE);
-                }
-            } else if (c.kind === "connect") {
+                const geometry = stats.regions();
+                const cen = geometry.centroid(r);
+                let aggregate = c.any ? c.kind === "close" ? Infinity : -Infinity : 0, count = 0;
                 for (const t of c.targets) {
-                    const len = stats.sharedLen(r, t);
+                    if (!geometry.physicalPair(r, t)) continue;
+                    const o = geometry.centroid(t);
+                    const distance = Math.hypot(cen.x - o.x, cen.y - o.y) / diag;
+                    aggregate = c.any ? c.kind === "close" ? Math.min(aggregate, distance) : Math.max(aggregate, distance)
+                        : aggregate + distance;
+                    count++;
+                }
+                if (!count) continue;
+                const distance = c.any ? aggregate : aggregate / count;
+                const amount = (c.kind === "close" ? distance : 1 - distance) * w * W_CLOSE;
+                cost += amount;
+                note(c.kind + ":" + room.id, amount);
+            } else if (c.kind === "connect") {
+                const geometry = stats.regions();
+                const cen = geometry.centroid(r);
+                let best = null;
+                const price = target => {
+                    const len = geometry.sharedLength(r, target);
+                    if (len === null) return;
+                    const guide = c.frontageByTarget?.get(target);
+                    const cwl = guide?.need ?? constructionCwl(c, target);
+                    let amount = 0, category = null;
                     if (len === 0 && !c.required) {
-                        const o = stats.centroids[t];
-                        cost += (Math.hypot(cen.x - o.x, cen.y - o.y) / diag) * w * W_CLOSE;
-                        note("connect:" + room.id, (Math.hypot(cen.x - o.x, cen.y - o.y) / diag) * w * W_CLOSE);
-                    } else if (c.cwl > 0 && len > 0 && len < c.cwl) {
-                        cost += ((c.cwl - len) / c.cwl) * w * W_CWL;
-                        note("cwl:" + room.id, ((c.cwl - len) / c.cwl) * w * W_CWL);
+                        const o = geometry.centroid(target);
+                        amount = (Math.hypot(cen.x - o.x, cen.y - o.y) / diag) * w * W_CLOSE;
+                        category = "connect:";
+                    } else if (cwl > 0 && len > 0) {
+                        const uncertainty = (guide?.needError ?? 0) + Math.max(cwl, len) * (8 * Number.EPSILON);
+                        if (guide?.needUnits !== undefined && Number.isFinite(len)
+                            && (!Number.isFinite(cwl) || guide.needError > 0 || Math.abs(cwl - len) <= uncertainty)) {
+                            const need = BigInt(guide.needUnits), missing = need - limitUnits(len);
+                            if (missing > 0n) {
+                                amount = frontageConnectionCost(missing, need, w);
+                                category = "cwl:";
+                            }
+                        } else if (len < cwl) {
+                            const deficit = cwl === Infinity && Number.isFinite(len) ? 1 : (cwl - len) / cwl;
+                            const weighted = deficit * w;
+                            if (Number.isFinite(cwl) && Number.isFinite(w) && w !== 0 && Math.abs(weighted) < 2 ** -1022) {
+                                const need = guide?.needUnits === undefined ? limitUnits(cwl) : BigInt(guide.needUnits);
+                                amount = frontageConnectionCost(need - limitUnits(len), need, w);
+                            } else amount = weighted * W_CWL;
+                            category = "cwl:";
+                        }
                     }
-                    if (c.any && len > 0) {
-                        break;
+                    if (c.any) {
+                        const contact = len > 0;
+                        // Required disconnection is handled by the hard key.
+                        // Its absent proximity charge cannot defeat an actual
+                        // contact when selecting this advisory width gradient.
+                        if (!best || (c.required && contact && !best.contact)
+                            || ((!c.required || contact === best.contact) && amount < best.amount)) {
+                            best = { amount, category, contact };
+                        }
+                    } else if (category) {
+                        cost += amount;
+                        note(category + room.id, amount);
                     }
+                };
+                for (const t of c.targets) price(t);
+                for (const name of c.externalTargets ?? []) {
+                    price(geometry.externalId(r, name) ?? suppliedRegion(extAdj, name));
+                }
+                if (best?.category) {
+                    cost += best.amount;
+                    note(best.category + room.id, best.amount);
                 }
             }
         }
     }
 
+    // A completed subdivision transfers all ownership to the children.
+    // Score each configured parent's union once, on this same board snapshot.
+    if (delivered) {
+        for (let r = 0; r < rooms.length; r++) {
+            const room = rooms[r];
+            if (!room.areaMin && !room.sideMax) continue;
+            const regions = stats.regions();
+            if (regions.isParent(r) && regions.size(r)) {
+                cost += geometryLimitCost(room, regions.size(r), regions.bounds(r), state, note);
+            }
+        }
+    }
     return cost;
 }
 
@@ -2246,7 +3133,7 @@ function subdivide(state) {
     const { W, H, cells } = state;
     const W2 = W * 2;
     const H2 = H * 2;
-    const next = new Int16Array(W2 * H2);
+    const next = new Int32Array(W2 * H2);
     for (let y = 0; y < H2; y++) {
         for (let x = 0; x < W2; x++) {
             next[y * W2 + x] = cells[(y >> 1) * W + (x >> 1)];
@@ -2262,11 +3149,43 @@ function subdivide(state) {
     }
 }
 
+function refinementRules(rooms, rules = requiredRules(rooms)) {
+    const nativeWidths = rules.filter(widenedDoor);
+    return { rules, nativeWidths };
+}
+
+// The ordinary occupied transfers already preserve their construction rules.
+// A free claim can change any native relation; a widened construction door
+// can stay unsatisfied even as its authored door is lost. Check these rules
+// on the two complete boards. A veto leaves the original strip restored.
+function preserveNativeSlide(state, scopeParent, undo, rules, extAdj, initialStats, finalStats) {
+    if (!rules.length) return true;
+    const satisfied = (rule, stats) => ruleSatisfied(rule, stats,
+        state.rooms[rule.subject].parent === scopeParent ? extAdj : undefined, true);
+    const after = finalStats || collectStats(state);
+    const failed = rules.filter(rule => !satisfied(rule, after));
+    if (!failed.length) return true;
+
+    // Statistics compute seams lazily against the currently painted board.
+    const moved = undo.map(([idx, owner]) => {
+        const receiver = state.cells[idx];
+        state.cells[idx] = owner;
+        return receiver;
+    });
+    const before = initialStats || collectStats(state);
+    if (failed.some(rule => satisfied(rule, before))) return false;
+    for (let i = 0; i < undo.length; i++) state.cells[undo[i][0]] = moved[i];
+    return true;
+}
+
 // Wall slide for a rectangular room: grow claims the strip adjacent to one
-// bbox side, shrink gives one bbox edge strip away. All-or-nothing with
-// rollback; accepted only when softCost improves and every rect-flagged room
-// that was rectangular before stays rectangular.
-function trySlide(state, r, dir, grow, roomIdxs, extAdj, allowFlip, costBefore, initialStats, initialSatisfaction, rules) {
+// bbox side, shrink gives one bbox edge strip away. A scored slide must
+// improve costBefore. Feasibility-only callers rank completed strips separately.
+// Both modes preserve intact rectangles and roll back the entire failed strip.
+function trySlide(state, r, dir, grow, roomIdxs, extAdj, allowFlip, options) {
+    if (!roomIdxs.includes(r)) return null;
+    const { costBefore, feasibilityOnly, initialStats, initialSatisfaction, refinement } = options;
+    const rules = refinement?.rules || options.rules;
     const { W, H, cells, rooms } = state;
     const e = roomExtent(state, r);
     const strip = [];
@@ -2300,7 +3219,7 @@ function trySlide(state, r, dir, grow, roomIdxs, extAdj, allowFlip, costBefore, 
     };
     const undo = [];
     const connectedDonors = new Set();
-    if (costBefore === Infinity && initialStats) {
+    if (feasibilityOnly && initialStats) {
         const donors = grow ? new Set(strip.map(idx => cells[idx]).filter(owner => owner >= 0 && owner !== r)) : new Set([r]);
         for (const donor of donors) {
             const extent = initialStats.bbox[donor];
@@ -2314,7 +3233,7 @@ function trySlide(state, r, dir, grow, roomIdxs, extAdj, allowFlip, costBefore, 
             }
         }
     }
-    const transferContext = costBefore === Infinity
+    const transferContext = feasibilityOnly
         ? {
             rules: rules || requiredRules(rooms),
             stats: initialStats,
@@ -2337,7 +3256,12 @@ function trySlide(state, r, dir, grow, roomIdxs, extAdj, allowFlip, costBefore, 
             if (owner === r) {
                 continue;
             }
-            if (owner >= 0 && ((!transferContext && !roomIdxs.includes(owner)) || !allowFlip(owner, r))) {
+            // A completed child partition has no free cells inside its parent.
+            if (owner < 0 && rooms[r].parent >= 0) {
+                rollback();
+                return null;
+            }
+            if (owner >= 0 && (!roomIdxs.includes(owner) || !allowFlip(owner, r))) {
                 rollback();
                 return null;
             }
@@ -2348,6 +3272,10 @@ function trySlide(state, r, dir, grow, roomIdxs, extAdj, allowFlip, costBefore, 
             }
             undo.push([idx, owner]);
         } else {
+            if (owner !== r) {
+                rollback();
+                return null;
+            }
             // outward receiver first: the room just past the shed edge gains a
             // segment aligned with its own span and stays rectangular; lateral
             // receivers (often an already-transferred strip cell's new owner)
@@ -2361,7 +3289,7 @@ function trySlide(state, r, dir, grow, roomIdxs, extAdj, allowFlip, costBefore, 
             const receivers = [];
             for (let i = 0; i < nn; i++) {
                 const o = cells[nb[i]];
-                if (o >= 0 && o !== r && (transferContext || roomIdxs.includes(o))
+                if (o >= 0 && o !== r && roomIdxs.includes(o)
                     && allowFlip(r, o) && !receivers.includes(o)) {
                     receivers.push(o);
                 }
@@ -2402,28 +3330,34 @@ function trySlide(state, r, dir, grow, roomIdxs, extAdj, allowFlip, costBefore, 
         return null;
     }
 
-    if (costBefore === Infinity) {
-        return 0;
+    const cost = feasibilityOnly ? 0 : softCost(state, roomIdxs, extAdj);
+    if (!feasibilityOnly && !(cost < costBefore - 1e-9)) {
+        rollback();
+        return null;
     }
-    const cost = softCost(state, roomIdxs, extAdj);
-    if (cost < costBefore - 1e-9) {
-        return cost;
-    }
-    rollback();
-    return null;
+    const guard = refinement || refinementRules(rooms, rules);
+    const required = undo.some(([, owner]) => owner < 0) ? guard.rules : guard.nativeWidths;
+    if (!preserveNativeSlide(state, rooms[r].parent, undo, required, extAdj, initialStats, transferContext?.stats)) return null;
+    return cost;
 }
 
 // Greedy boundary flips + wall slides. allowFlip filters which room pairs may
 // exchange cells (outer pass: parentless rooms only; sibling pass: same
 // parent). Single-cell flips never break an intact rectangle; rect rooms move
 // via all-or-nothing strip slides instead.
-function optimizeBoundary(state, roomIdxs, extAdj, allowFlip) {
+function optimizeBoundary(state, roomIdxs, extAdj, allowFlip, passLimit = MAX_OPT_PASSES) {
     const { W, H, rooms } = state;
     const nb = [0, 0, 0, 0];
     const idxSet = new Set(roomIdxs);
+    const refinement = refinementRules(rooms);
+    // Examine both widths with the single transfer's existing before/after
+    // stats and affected operands. Its construction rules keep their identity.
+    const transferRules = refinement.nativeWidths.length
+        ? refinement.rules.concat(refinement.nativeWidths.map(rule => ({ ...rule, cwl: rule.origCwl, targetCwls: undefined })))
+        : refinement.rules;
     let cost = softCost(state, roomIdxs, extAdj);
 
-    for (let pass = 0; pass < MAX_OPT_PASSES; pass++) {
+    for (let pass = 0; pass < passLimit; pass++) {
         let changes = 0;
 
         for (let idx = 0; idx < state.cells.length; idx++) {
@@ -2445,11 +3379,14 @@ function optimizeBoundary(state, roomIdxs, extAdj, allowFlip) {
                 }
                 const donorWasRect = rooms[donor].rect && isRectangle(state, donor);
                 const rWasRect = rooms[r].rect && isRectangle(state, r);
-                if (!tryTransfer(state, idx, r, extAdj)) {
-                    continue;
-                }
-                if ((donorWasRect && !isRectangle(state, donor)) || (rWasRect && !isRectangle(state, r))) {
+                if (donorWasRect || rWasRect) {
+                    state.cells[idx] = r;
+                    const breaksRect = (donorWasRect && !isRectangle(state, donor))
+                        || (rWasRect && !isRectangle(state, r));
                     state.cells[idx] = donor;
+                    if (breaksRect) continue;
+                }
+                if (!tryTransfer(state, idx, r, extAdj, undefined, undefined, transferRules)) {
                     continue;
                 }
                 const next = softCost(state, roomIdxs, extAdj);
@@ -2470,7 +3407,7 @@ function optimizeBoundary(state, roomIdxs, extAdj, allowFlip) {
                 for (const grow of [true, false]) {
                     // repeat while improving: a starved room may need many strips
                     for (let step = 0; step < 64; step++) {
-                        const next = trySlide(state, r, dir, grow, roomIdxs, extAdj, allowFlip, cost);
+                        const next = trySlide(state, r, dir, grow, roomIdxs, extAdj, allowFlip, { costBefore: cost, refinement });
                         if (next === null) {
                             break;
                         }
@@ -2493,57 +3430,61 @@ function optimizeBoundary(state, roomIdxs, extAdj, allowFlip) {
 // =============================================================================
 
 function externalAdjacencyForParent(state, parentIdx) {
-    const parentScope = state.rooms[parentIdx].parent;
-    const externalNames = new Set();
-    for (const room of state.rooms) {
-        if (room.parent !== parentIdx) {
-            continue;
-        }
-        for (const rule of room.rules) {
+    const { rooms, cells } = state;
+    const tree = roomHierarchy(rooms);
+    const sets = new Map();
+    const extAdj = Object.create(null);
+    for (let i = 0; i < rooms.length; i++) {
+        if (rooms[i].parent !== parentIdx) continue;
+        for (const rule of rooms[i].rules) {
             for (const name of rule.externalTargets || []) {
-                externalNames.add(name);
+                if (Object.hasOwn(extAdj, name)) continue;
+                const id = tree.externalId(i, name);
+                const region = new Set();
+                extAdj[name] = region;
+                if (id !== undefined && id !== parentIdx) sets.set(id, region);
             }
         }
     }
-
-    const extAdj = {};
-    for (const name of externalNames) {
-        const outer = state.rooms.find(room => room.id === name && room.parent === parentScope);
-        if (!outer) {
-            continue;
-        }
-        extAdj[name] = new Set();
-        for (let idx = 0; idx < state.cells.length; idx++) {
-            if (state.cells[idx] === outer.index) {
-                extAdj[name].add(idx);
-            }
-        }
+    // Targets are siblings. Propagate each requested target to its descendant
+    // owners once, then materialize their disjoint cell sets in one board scan.
+    if (sets.size) {
+        const byOwner = new Array(rooms.length);
+        for (const i of tree.order) byOwner[i] = sets.get(i) ?? byOwner[rooms[i].parent];
+        for (let i = 0; i < cells.length; i++) byOwner[cells[i]]?.add(i);
     }
     return extAdj;
 }
 
-function deliveredRequiredViolationCount(state, activeIdxs, stats = collectStats(state)) {
+function deliveredRequirements(state, activeIdxs, stats, details = false, extAdj, externalScopes) {
+    const { rooms } = state;
+    const geometry = stats.regions();
     const active = new Set(activeIdxs);
-    let violations = 0;
-    for (const rule of requiredRules(state.rooms)) {
-        const subject = state.rooms[rule.subject];
-        if (!active.has(rule.subject) && !subject.childIdxs) {
-            continue;
+    const ruleRows = [], shapeRows = [];
+    let failedRules = 0, failedShapes = 0;
+    for (let i = 0; i < rooms.length; i++) {
+        if (!active.has(i) && !geometry.isParent(i)) continue;
+        for (const rule of rooms[i].rules) {
+            if (!rule.required) continue;
+            // A supplied map belongs to its declaring scope. Registered
+            // exterior names still take precedence in ruleSatisfied.
+            const supplied = externalScopes?.has(rooms[i].parent) ? extAdj : undefined;
+            const ok = ruleSatisfied(rule, stats, supplied, true);
+            if (!ok) failedRules++;
+            if (details) ruleRows.push({ ok, text: describeRule(rule, rooms, geometry) });
         }
-        if (subject.childIdxs) {
-            const extAdj = externalAdjacencyForParent(state, rule.subject);
-            if (!connectSatisfiedFromRegion(state, rule, unionCells(state, subject.childIdxs), extAdj)) {
-                violations++;
-            }
-            continue;
-        }
-        const extAdj = subject.parent >= 0 ? externalAdjacencyForParent(state, subject.parent) : undefined;
-        if (!ruleSatisfied(rule, state, stats, extAdj)) {
-            violations++;
+        if (rooms[i].shapeRequired) {
+            const ok = geometry.rectangle(i);
+            if (!ok) failedShapes++;
+            if (details) shapeRows.push({ ok, text: `${roomPath(rooms, i)} shape rect required` });
         }
     }
-    return violations + activeIdxs.filter(roomIdx =>
-        state.rooms[roomIdx].shapeRequired && !isRectangleInStats(stats, roomIdx)).length;
+    return { ruleRows, shapeRows, failedRules, failedShapes };
+}
+
+function deliveredRequiredViolationCount(state, activeIdxs, stats = collectStats(state)) {
+    const { failedRules, failedShapes } = deliveredRequirements(state, activeIdxs, stats);
+    return failedRules + failedShapes;
 }
 
 function finalPolishGeometry(state) {
@@ -2567,11 +3508,13 @@ function finalPolishGeometry(state) {
 }
 
 function finalPolishQuality(state, activeIdxs, measureRequired = true) {
-    const stats = measureRequired ? collectStats(state) : finalPolishGeometry(state);
+    const requiredStats = measureRequired ? collectStats(state) : undefined;
+    const stats = requiredStats ?? finalPolishGeometry(state);
     let nonRect = 0;
     let sideViolations = 0;
     let sideTotal = 0;
     let aspectViolations = 0;
+    let boundsCost = 0;
     let hallwayBloat = 0;
     let hallwayBloatWorst = 0;
     let hallwayCount = 0;
@@ -2590,12 +3533,15 @@ function finalPolishQuality(state, activeIdxs, measureRequired = true) {
         const height = (extent.y1 - extent.y0 + 1) * state.cellH;
         if (room.sideMin > 0) {
             sideTotal++;
-            if (Math.min(width, height) < room.sideMin - 1e-6) {
+            if (room.sideMin - Math.min(width, height) > 1e-6) {
                 sideViolations++;
             }
         }
-        if (room.ratioMax > 0 && Math.max(width, height) / Math.min(width, height) > room.ratioMax + 1e-6) {
+        if (room.ratioMax > 0 && Math.max(width, height) / Math.min(width, height) - room.ratioMax > 1e-6) {
             aspectViolations++;
+        }
+        if (size && (room.areaMin || room.sideMax)) {
+            boundsCost += geometryLimitCost(room, size, extent, state);
         }
         if (!room.area) {
             const bloat = size / room.quota;
@@ -2609,11 +3555,12 @@ function finalPolishQuality(state, activeIdxs, measureRequired = true) {
     }
 
     return {
-        requiredViolations: measureRequired ? deliveredRequiredViolationCount(state, activeIdxs, stats) : undefined,
+        requiredViolations: requiredStats ? deliveredRequiredViolationCount(state, activeIdxs, requiredStats) : undefined,
         nonRect,
         sideViolations,
         sideTotal,
         aspectViolations,
+        boundsCost,
         hallwayBloat: hallwayCount ? hallwayBloat / hallwayCount : 0,
         hallwayBloatWorst,
         hallwayCount,
@@ -2622,19 +3569,14 @@ function finalPolishQuality(state, activeIdxs, measureRequired = true) {
 }
 
 function compareFinalPolishQuality(a, b) {
-    return (a.requiredViolations - b.requiredViolations)
-        || (a.nonRect - b.nonRect)
-        || (a.sideViolations - b.sideViolations)
-        || (a.aspectViolations - b.aspectViolations)
-        || (a.hallwayBloat - b.hallwayBloat)
-        || (a.hallwayBloatWorst - b.hallwayBloatWorst)
-        || (a.quotaDeviation - b.quotaDeviation);
+    return (a.requiredViolations - b.requiredViolations) || compareFinalPolishInterests(a, b);
 }
 
 function compareFinalPolishInterests(a, b) {
     return (a.nonRect - b.nonRect)
         || (a.sideViolations - b.sideViolations)
         || (a.aspectViolations - b.aspectViolations)
+        || (a.boundsCost - b.boundsCost)
         || (a.hallwayBloat - b.hallwayBloat)
         || (a.hallwayBloatWorst - b.hallwayBloatWorst)
         || (a.quotaDeviation - b.quotaDeviation);
@@ -2654,8 +3596,10 @@ function finalPolishGroups(state, activeIdxs) {
 
 function finalPolishSlideCandidates(state, activeIdxs, groups, rules, saved, onlyParent) {
     const candidates = [];
+    state.cells.set(saved);
     const savedStats = collectStats(state);
     const initialSatisfaction = new Map();
+    const refinement = refinementRules(state.rooms, rules);
     for (const roomIdxs of groups) {
         const parent = state.rooms[roomIdxs[0]].parent;
         if (onlyParent !== undefined && parent !== onlyParent) {
@@ -2663,16 +3607,14 @@ function finalPolishSlideCandidates(state, activeIdxs, groups, rules, saved, onl
         }
         const allowed = new Set(roomIdxs);
         const allowFlip = (a, b) => allowed.has(a) && allowed.has(b);
-        const extAdj = parent >= 0 ? externalAdjacencyForParent(state, parent) : undefined;
         for (const roomIdx of roomIdxs) {
             if (!state.rooms[roomIdx].rect || !isRectangleInStats(savedStats, roomIdx)) {
                 continue;
             }
             for (const dir of DIRS) {
                 for (const grow of [true, false]) {
-                    state.cells.set(saved);
-                    if (trySlide(state, roomIdx, dir, grow, roomIdxs, extAdj, allowFlip,
-                        Infinity, savedStats, initialSatisfaction, rules) === null) {
+                    if (trySlide(state, roomIdx, dir, grow, roomIdxs, undefined, allowFlip,
+                        { feasibilityOnly: true, initialStats: savedStats, initialSatisfaction, refinement }) === null) {
                         continue;
                     }
                     candidates.push({
@@ -2680,6 +3622,7 @@ function finalPolishSlideCandidates(state, activeIdxs, groups, rules, saved, onl
                         quality: finalPolishQuality(state, activeIdxs, false),
                         cells: state.cells.slice(),
                     });
+                    state.cells.set(saved);
                 }
             }
         }
@@ -2695,8 +3638,11 @@ function bestFinalPolishCandidate(state, activeIdxs, candidates, current) {
             && compareFinalPolishInterests(candidate.quality, current) >= 0) {
             continue;
         }
-        state.cells.set(candidate.cells);
-        candidate.quality.requiredViolations = deliveredRequiredViolationCount(state, activeIdxs);
+        // Observe candidate geometry without repainting the caller's board.
+        // Capture only the consumed fields, on their original source receiver.
+        const observed = { W: state.W, H: state.H, rooms: state.rooms,
+            cells: candidate.cells, cellW: state.cellW, cellH: state.cellH };
+        candidate.quality.requiredViolations = deliveredRequiredViolationCount(observed, activeIdxs);
         if (compareFinalPolishQuality(candidate.quality, current) >= 0) {
             continue;
         }
@@ -2718,7 +3664,9 @@ function bestCompoundFinalPolishCandidate(state, activeIdxs, groups, rules, curr
             && candidate.quality.aspectViolations <= current.aspectViolations);
     for (const first of firstMoves) {
         state.cells.set(first.cells);
-        // Separate parent/sibling groups cannot unlock each other's slides.
+        // Limit this bounded compound search to the same parent group. An
+        // exterior requirement can couple groups; those combinations are not
+        // enumerated by this policy.
         const secondMoves = finalPolishSlideCandidates(state, activeIdxs, groups, rules,
             first.cells, first.parent)
             .filter(candidate => candidate.quality.sideViolations < current.sideViolations
@@ -2772,78 +3720,157 @@ function polishWinningLayout(state, activeIdxs) {
 // Inside blocks
 // =============================================================================
 
-function cwlCells(state, cwl) {
-    return Math.max(1, Math.ceil((cwl - 1e-6) / state.cellW));
+function cwlCells(state, cwl, pitch = state.cellW) {
+    // Use the physical verdict directly: shifting cwl by epsilon can round
+    // away a real shortfall. No stripe can exceed the longest grid side.
+    let low = 1, high = Math.max(state.W, state.H);
+    if (cwl - high * pitch > 1e-6) return high + 1;
+    while (low < high) {
+        const middle = Math.floor((low + high) / 2);
+        if (cwl - middle * pitch <= 1e-6) high = middle;
+        else low = middle + 1;
+    }
+    return low;
 }
 
-function frontageAxisRuns(state, mask, extUnion) {
-    const out = {};
-    longestAxisRun(state, (i, j) =>
-        (mask.has(i) && extUnion.has(j)) || (mask.has(j) && extUnion.has(i)), out);
-    return out;
+function stripeBounds(W, cells) {
+    const box = { x0: Infinity, x1: -1, y0: Infinity, y1: -1 };
+    for (const idx of cells) {
+        const x = idx % W, y = (idx / W) | 0;
+        box.x0 = Math.min(box.x0, x);
+        box.x1 = Math.max(box.x1, x);
+        box.y0 = Math.min(box.y0, y);
+        box.y1 = Math.max(box.y1, y);
+    }
+    return box;
+}
+
+function needsExteriorDoor(rule) {
+    return rule.kind === "connect" && rule.required && rule.externalTargets?.length
+        && !(rule.any && rule.targets.some(t => t !== rule.subject));
+}
+
+// A common window can constrain stripe cuts only when the possible exterior
+// contacts occupy one contiguous wall with the parent on the same side.
+function stripeFrontage(state, childIdxs, mask, extAdj) {
+    const widths = new Map(), names = new Set(), doors = [];
+    for (const r of childIdxs) {
+        for (const rule of state.rooms[r].rules) {
+            if (!needsExteriorDoor(rule)) continue;
+            doors.push(rule);
+            widths.set(r, Math.max(widths.get(r) || 0, rule.cwl || 0));
+            for (const name of rule.externalTargets) names.add(name);
+        }
+    }
+    if (!widths.size) return null;
+    const parent = state.rooms[childIdxs[0]].parent;
+    if (childIdxs.some(r => state.rooms[r].parent !== parent)) return null;
+    // A named sibling of the parent has an authoritative logical footprint.
+    // Only unregistered exterior names use the caller's explicit cells.
+    const registered = new Set();
+    if (parent >= 0) {
+        for (const room of state.rooms) {
+            if (room.parent === state.rooms[parent].parent && names.has(room.id)) registered.add(room.id);
+        }
+    }
+    const boundRegions = registered.size ? externalAdjacencyForParent(state, parent) : undefined;
+    const byName = new Map();
+    const neighbors = [0, 0, 0, 0];
+    for (const name of names) {
+        const region = suppliedRegion(registered.has(name) ? boundRegions : extAdj, name);
+        if (!region?.size) continue;
+        const cells = new Set();
+        for (const i of region) {
+            if (mask.has(i)) return null;
+            const count = neighborsOf(i, state.W, state.H, neighbors);
+            for (let k = 0; k < count; k++) {
+                if (!mask.has(neighbors[k])) continue;
+                cells.add(i);
+                break;
+            }
+        }
+        if (cells.size) byName.set(name, { cells });
+    }
+    // Measure each disjoint alternative once on its contact bounds. A child
+    // cannot make a straight door wider than the full parent mask can.
+    const wideEnough = (target, width) => {
+        if (width - Math.min(state.cellW, state.cellH) <= 1e-6) return true;
+        if (target.width === undefined) {
+            const axes = { vRun: 0, hRun: 0 };
+            longestAxisRun(state, (i, j) => (mask.has(i) && target.cells.has(j))
+                || (mask.has(j) && target.cells.has(i)), axes, stripeBounds(state.W, target.cells));
+            target.width = Math.max(axes.vRun * state.cellH, axes.hRun * state.cellW);
+        }
+        return width - target.width <= 1e-6;
+    };
+    const eligible = new Set();
+    for (const door of doors) {
+        let choices = door.externalTargets.map(name => byName.get(name)).filter(Boolean);
+        if (!door.any && choices.length !== door.externalTargets.length) return null;
+        if (door.any && door.externalTargets.length > 1) {
+            choices = choices.filter(target => wideEnough(target, door.cwl || 0));
+        }
+        if (!choices.length) return null;
+        for (const target of choices) eligible.add(target);
+    }
+    const exterior = new Set();
+    for (const target of eligible) for (const i of target.cells) exterior.add(i);
+    const axes = { vRun: 0, hRun: 0, vLo: 0, vHi: 0, hLo: 0, hHi: 0 };
+    let edges = 0, forward = 0;
+    const longest = longestAxisRun(state, (i, j) => {
+        if (mask.has(i) && exterior.has(j)) { edges++; forward++; return true; }
+        if (mask.has(j) && exterior.has(i)) { edges++; return true; }
+        return false;
+    }, axes);
+    if (!edges || edges !== longest || (forward && forward !== edges)) return null;
+    const pitch = axes.vRun ? state.cellH : state.cellW;
+    const minLines = new Map();
+    for (const [r, width] of widths) minLines.set(r, cwlCells(state, width, pitch));
+    return axes.vRun
+        ? { minLines, axis: "y", lo: axes.vLo, hi: axes.vHi }
+        : { minLines, axis: "x", lo: axes.hLo, hi: axes.hHi };
 }
 
 function bandLineCounts(lineCells, quotas, minLinesPer, doorLo, doorHi) {
     const roomCount = quotas.length;
     const lineCount = lineCells.length;
-    const cumulativeMin = new Array(roomCount + 1).fill(0);
-    const cumulativeDoorMin = new Array(roomCount + 1).fill(0);
-    for (let room = 0; room < roomCount; room++) {
-        cumulativeMin[room + 1] = cumulativeMin[room] + Math.max(1, minLinesPer[room]);
-        cumulativeDoorMin[room + 1] = cumulativeDoorMin[room] + minLinesPer[room];
+    // latest[i] leaves room for the entire suffix, including non-door bands
+    // between doors. Each positive door needs d lines of the window itself.
+    const latest = new Array(roomCount + 1);
+    latest[roomCount] = lineCount;
+    for (let room = roomCount - 1; room >= 0; room--) {
+        const door = minLinesPer[room];
+        latest[room] = latest[room + 1] - Math.max(1, door);
+        if (door > 0) {
+            if (doorHi + 1 - doorLo < door || latest[room + 1] < doorLo + door) return null;
+            latest[room] = Math.min(latest[room], doorHi + 1 - door);
+        }
     }
-    if (cumulativeMin[roomCount] > lineCount) {
-        return null;
-    }
-
-    const totalCells = lineCells.reduce((sum, count) => sum + count, 0);
-    const quotaSum = quotas.reduce((sum, quota) => sum + quota, 0) || 1;
-    const prefixCells = new Array(lineCount + 1).fill(0);
+    if (latest[0] < 0) return null;
+    const prefixes = [{ cells: 0, line: 0 }];
+    let totalCells = 0;
     for (let line = 0; line < lineCount; line++) {
-        prefixCells[line + 1] = prefixCells[line] + lineCells[line];
+        totalCells += lineCells[line];
+        // Zero-cell lines have the same weight. The earliest cut wins a tie.
+        if (totalCells !== prefixes[prefixes.length - 1].cells) prefixes.push({ cells: totalCells, line: line + 1 });
     }
-
-    const idealCut = room => {
-        let target = 0;
-        for (let prior = 0; prior < room; prior++) {
-            target += quotas[prior] / quotaSum * totalCells;
-        }
-        let bestLine = 0;
-        let bestError = Infinity;
-        for (let line = 0; line <= lineCount; line++) {
-            const error = Math.abs(prefixCells[line] - target);
-            if (error < bestError) {
-                bestError = error;
-                bestLine = line;
-            }
-        }
-        return bestLine;
-    };
-
-    const cuts = new Array(roomCount + 1);
-    cuts[0] = 0;
-    cuts[roomCount] = lineCount;
-    for (let room = 1; room < roomCount; room++) {
-        let low = Math.max(cuts[room - 1] + Math.max(1, minLinesPer[room - 1]), cumulativeMin[room]);
-        if (cumulativeDoorMin[room] > 0) {
-            low = Math.max(low, doorLo + cumulativeDoorMin[room]);
-        }
-        let high = lineCount - (cumulativeMin[roomCount] - cumulativeMin[room]);
-        const remainingDoorMin = cumulativeDoorMin[roomCount] - cumulativeDoorMin[room];
-        if (remainingDoorMin > 0) {
-            high = Math.min(high, doorHi + 1 - remainingDoorMin);
-        }
-        if (low > high) {
-            return null;
-        }
-        cuts[room] = Math.min(Math.max(idealCut(room), low), high);
-    }
-
+    const quotaSum = quotas.reduce((sum, quota) => sum + quota, 0) || 1;
+    let target = 0, ideal = 0, start = 0;
     const counts = [];
     for (let room = 0; room < roomCount; room++) {
-        counts.push(cuts[room + 1] - cuts[room]);
+        let end = lineCount;
+        if (room + 1 < roomCount) {
+            target += quotas[room] / quotaSum * totalCells;
+            while (ideal + 1 < prefixes.length && Math.abs(prefixes[ideal + 1].cells - target)
+                < Math.abs(prefixes[ideal].cells - target)) ideal++;
+            const door = minLinesPer[room];
+            const low = Math.max(start + Math.max(1, door), door > 0 ? doorLo + door : 0);
+            end = Math.min(Math.max(prefixes[ideal].line, low), latest[room + 1]);
+        }
+        counts.push(end - start);
+        start = end;
     }
-    return counts.every(count => count >= 1) ? counts : null;
+    return counts;
 }
 
 function permutations(values) {
@@ -2860,22 +3887,10 @@ function permutations(values) {
     return result;
 }
 
-function regionConnected(state, roomIdx) {
+function visitRegion(state, start, seen, mask) {
     const { W, H, cells } = state;
-    let start = -1;
-    let total = 0;
-    for (let idx = 0; idx < cells.length; idx++) {
-        if (cells[idx] !== roomIdx) {
-            continue;
-        }
-        total++;
-        start = start < 0 ? idx : start;
-    }
-    if (start < 0) {
-        return false;
-    }
-
-    const seen = new Set([start]);
+    const owner = cells[start];
+    seen[start] = 1;
     const stack = [start];
     const neighbors = [0, 0, 0, 0];
     while (stack.length) {
@@ -2883,14 +3898,37 @@ function regionConnected(state, roomIdx) {
         const count = neighborsOf(current, W, H, neighbors);
         for (let i = 0; i < count; i++) {
             const next = neighbors[i];
-            if (cells[next] !== roomIdx || seen.has(next)) {
+            if (cells[next] !== owner || seen[next] || (mask && !mask.has(next))) {
                 continue;
             }
-            seen.add(next);
+            seen[next] = 1;
             stack.push(next);
         }
     }
-    return seen.size === total;
+}
+
+function regionConnected(state, roomIdx) {
+    const start = state.cells.indexOf(roomIdx);
+    if (start < 0) return false;
+    const seen = new Uint8Array(state.cells.length);
+    visitRegion(state, start, seen);
+    return state.cells.every((owner, idx) => owner !== roomIdx || seen[idx]);
+}
+
+// Scan the original boundary once and visit each child's component once.
+function validChildPartition(state, childIdxs, mask, sourceCells) {
+    const { cells } = state;
+    const remaining = new Set(childIdxs);
+    const seen = new Uint8Array(cells.length);
+    for (let i = 0; i < cells.length; i++) {
+        if (!mask.has(i)) {
+            if (cells[i] !== sourceCells[i]) return false;
+        } else if (!seen[i]) {
+            if (!remaining.delete(cells[i])) return false;
+            visitRegion(state, i, seen, mask);
+        }
+    }
+    return remaining.size === 0;
 }
 
 function stripeCandidateOrders(childIdxs, rooms) {
@@ -2901,14 +3939,16 @@ function stripeCandidateOrders(childIdxs, rooms) {
     return [descending, descending.slice().reverse()];
 }
 
-function siblingBalance(state, childIdxs) {
-    const sizes = collectStats(state).sizes;
+function siblingBalance(sizes, childIdxs) {
     const childSizes = childIdxs.map(roomIdx => Math.max(sizes[roomIdx], 0.5));
     return Math.max(...childSizes) / Math.min(...childSizes) - 1;
 }
 
-function scoreInsideCandidate(state, childIdxs, extAdj) {
-    const ruleUnsat = unsatisfiedRequired(state, extAdj).filter(rule => childIdxs.includes(rule.subject)).length;
+function scoreInsideCandidate(state, childIdxs, extAdj, mask, sourceCells) {
+    if (!validChildPartition(state, childIdxs, mask, sourceCells)) return null;
+    const stats = collectStats(state);
+    const rules = requiredRules(childIdxs.map(idx => state.rooms[idx]));
+    const ruleUnsat = rules.filter(rule => !ruleSatisfied(rule, stats, extAdj)).length;
     const shapeUnsat = requiredShapeViolations(state, childIdxs).length;
     const ragged = childIdxs.filter(roomIdx => state.rooms[roomIdx].rect && !isRectangle(state, roomIdx)).length;
     return {
@@ -2916,7 +3956,7 @@ function scoreInsideCandidate(state, childIdxs, extAdj) {
         unsat: ruleUnsat + shapeUnsat,
         ragged,
         cost: softCost(state, childIdxs, extAdj),
-        balance: siblingBalance(state, childIdxs),
+        balance: siblingBalance(stats.sizes, childIdxs),
         cells: state.cells.slice(),
     };
 }
@@ -2927,35 +3967,13 @@ function stripeCandidates(state, childIdxs, mask, extAdj) {
         return null;
     }
 
-    const externalUnion = new Set();
-    const needsDoor = new Set();
-    let cwl = 0;
-    for (const roomIdx of childIdxs) {
-        for (const rule of rooms[roomIdx].rules) {
-            if (rule.kind !== "connect" || !rule.required || !rule.externalTargets?.length) {
-                continue;
-            }
-            needsDoor.add(roomIdx);
-            cwl = Math.max(cwl, rule.cwl || 0);
-            for (const name of rule.externalTargets) {
-                for (const idx of extAdj[name] || []) {
-                    externalUnion.add(idx);
-                }
-            }
-        }
+    const frontage = stripeFrontage(state, childIdxs, mask, extAdj);
+    let doorLines = 0;
+    if (frontage) {
+        for (const minimum of frontage.minLines.values()) doorLines += minimum;
+        if (doorLines > frontage.hi - frontage.lo + 1) return null;
     }
-
-    const doorMin = cwlCells(state, cwl);
-    const runs = externalUnion.size ? frontageAxisRuns(state, mask, externalUnion) : null;
-    const extent = [...mask].reduce((box, idx) => {
-        const x = idx % W;
-        const y = (idx / W) | 0;
-        box.x0 = Math.min(box.x0, x);
-        box.x1 = Math.max(box.x1, x);
-        box.y0 = Math.min(box.y0, y);
-        box.y1 = Math.max(box.y1, y);
-        return box;
-    }, { x0: Infinity, x1: -1, y0: Infinity, y1: -1 });
+    const extent = stripeBounds(W, mask);
     const rowCells = new Array(extent.y1 - extent.y0 + 1).fill(0);
     const columnCells = new Array(extent.x1 - extent.x0 + 1).fill(0);
     for (const idx of mask) {
@@ -2963,58 +3981,55 @@ function stripeCandidates(state, childIdxs, mask, extAdj) {
         columnCells[(idx % W) - extent.x0]++;
     }
 
-    const requiredDoorLines = needsDoor.size * doorMin;
-    const axes = [];
-    if (!runs || runs.vRun >= requiredDoorLines) {
-        axes.push("y");
-    }
-    if (!runs || runs.hRun >= requiredDoorLines) {
-        axes.push("x");
-    }
+    const axes = ["y", "x"].filter(axis => {
+        const lines = axis === "y" ? rowCells : columnCells;
+        if (lines.reduce((occupied, cells) => occupied + Number(cells > 0), 0) < childIdxs.length) return false;
+        if (!frontage) return true;
+        // Perpendicular stripes can reach the same straight wall in one band.
+        if (axis !== frontage.axis) return frontage.minLines.size === 1;
+        return doorLines + childIdxs.length - frontage.minLines.size <= lines.length;
+    });
+    if (!axes.length) return null;
+    const orders = stripeCandidateOrders(childIdxs, rooms)
+        .slice(0, Math.floor(MAX_STRIPE_CANDIDATES / axes.length));
 
     const saved = cells.slice();
     let best = null;
-    let generated = 0;
     for (const axis of axes) {
         const lineCells = axis === "y" ? rowCells : columnCells;
         const base = axis === "y" ? extent.y0 : extent.x0;
-        const doorLo = runs ? (axis === "y" ? runs.vLo : runs.hLo) - base : 0;
-        const doorHi = runs ? (axis === "y" ? runs.vHi : runs.hHi) - base : lineCells.length - 1;
-        for (const order of stripeCandidateOrders(childIdxs, rooms)) {
-            if (generated++ >= MAX_STRIPE_CANDIDATES) {
-                break;
-            }
-            const minLines = order.map(roomIdx => needsDoor.has(roomIdx) ? doorMin : 0);
+        const constrained = frontage?.axis === axis;
+        const doorLo = constrained ? frontage.lo - base : 0;
+        const doorHi = constrained ? frontage.hi - base : lineCells.length - 1;
+        for (const order of orders) {
+            const minLines = order.map(r => constrained ? frontage.minLines.get(r) || 0 : 0);
             const counts = bandLineCounts(lineCells, order.map(roomIdx => rooms[roomIdx].quota), minLines, doorLo, doorHi);
             if (!counts) {
                 continue;
             }
 
             cells.set(saved);
-            for (const idx of mask) {
-                cells[idx] = -1;
-            }
+            const lineOwners = new Array(lineCells.length);
             let line = 0;
             for (let room = 0; room < order.length; room++) {
                 const lineEnd = line + counts[room];
-                for (const idx of mask) {
-                    const position = axis === "y" ? ((idx / W) | 0) - extent.y0 : (idx % W) - extent.x0;
-                    if (position >= line && position < lineEnd) {
-                        cells[idx] = order[room];
-                    }
-                }
+                lineOwners.fill(order[room], line, lineEnd);
                 line = lineEnd;
             }
-            const connected = order.every(roomIdx => regionConnected(state, roomIdx));
+            for (const idx of mask) {
+                const position = axis === "y" ? ((idx / W) | 0) - extent.y0 : (idx % W) - extent.x0;
+                cells[idx] = lineOwners[position];
+            }
+            const connected = validChildPartition(state, childIdxs, mask, saved);
             const legal = connected && [...mask].every(idx => cellLegalForRoom(state, idx, rooms[cells[idx]]));
             if (!legal) {
                 continue;
             }
 
-            repairInside(state, childIdxs, mask, extAdj);
+            repair(state, extAdj, mask, childIdxs);
             rectify(state, childIdxs, extAdj, mask);
-            const candidate = scoreInsideCandidate(state, childIdxs, extAdj);
-            if (!best || compareCandidates(candidate, best) < 0) {
+            const candidate = scoreInsideCandidate(state, childIdxs, extAdj, mask, saved);
+            if (candidate && (!best || compareCandidates(candidate, best) < 0)) {
                 best = candidate;
             }
         }
@@ -3023,132 +4038,107 @@ function stripeCandidates(state, childIdxs, mask, extAdj) {
     return best;
 }
 
-function solveInside(state, parentIdx, warnings, seed, warn) {
-    const parent = state.rooms[parentIdx];
+function solveInside(live, parentIdx, warnings, seed, warn, limits = undefined) {
+    const parent = live.rooms[parentIdx];
     const inner = parent.inside;
-
-    const childRooms = compileRooms(inner.modules, inner.config, warnings, {
-        inside: true,
-        scope: roomPath(state.rooms, parentIdx),
-        warn,
-    });
-
-    // children are never hubs: rect by default, 'shapes free' (inherited or
-    // local) restores polyomino mode
-    for (const c of childRooms) {
-        c.rect = (c.shape ?? (inner.config.shapes === "free" ? "free" : "rect")) === "rect";
-        c.shapeRequired = c.shape !== "free" && (c.shapeRequired || !!inner.config.shapeRequired);
-    }
-    // register children as rooms on the shared state
-    const base = state.rooms.length;
-    for (const c of childRooms) {
-        c.index = base + c.index;
-        c.parent = parentIdx;
-        for (const rule of c.rules) {
-            rule.subject += base;
-            if (rule.targets) {
-                rule.targets = rule.targets.map(t => t + base);
-            }
-        }
-        state.rooms.push(c);
-    }
+    if (!inner.modules.length) return null;
 
     const mask = new Set();
-    for (let i = 0; i < state.cells.length; i++) {
-        if (state.cells[i] === parentIdx) {
-            mask.add(i);
+    for (let i = 0; i < live.cells.length; i++) {
+        if (live.cells[i] === parentIdx) mask.add(i);
+    }
+    const scope = roomPath(live.rooms, parentIdx);
+    if (inner.modules.length > mask.size) {
+        return `grid: inside '${scope}' has ${mask.size} cells for ${inner.modules.length} children`;
+    }
+
+    // -1 remains free; every registered nonnegative owner must fit the board.
+    const base = live.rooms.length;
+    const childModules = inner.modules;
+    if (childModules.length > 0x80000000 - base) {
+        return `grid: inside '${scope}' exceeds the registered owner capacity of 2147483648 rooms`;
+    }
+
+    const children = compileRooms(childModules, inner.config, warnings, {
+        inside: true, scope, scopeId: parentIdx, warn, parent, limits,
+    });
+    const shares = childAreaShares(children);
+    for (const child of children) {
+        child.quota = Math.max(1, Math.round(shares[child.index] * mask.size));
+        child.index += base;
+        child.parent = parentIdx;
+        for (const rule of child.rules) {
+            rule.subject += base;
+            if (rule.targets) rule.targets = rule.targets.map(t => t + base);
         }
     }
-
-    // external adjacency for cross-boundary connects: outer room id → cell set
-    const extAdj = {};
-    for (const c of childRooms) {
-        for (const rule of c.rules) {
-            for (const name of rule.externalTargets || []) {
-                if (!extAdj[name]) {
-                    const outer = state.rooms.find(r => r.id === name && r.parent === parent.parent);
-                    if (!outer) {
-                        continue;
-                    }
-                    extAdj[name] = new Set();
-                    for (let i = 0; i < state.cells.length; i++) {
-                        if (state.cells[i] === outer.index) {
-                            extAdj[name].add(i);
-                        }
-                    }
-                }
-            }
-        }
+    const childIdxs = children.map(child => child.index);
+    const state = { ...live, rooms: live.rooms.concat(children), cells: live.cells.slice() };
+    state.rooms[parentIdx] = { ...parent, childIdxs };
+    const failure = `grid: inside '${scope}' could not form a complete connected partition for ${children.length} children`;
+    if (children.length === 1) {
+        // The whole footprint is the only partition. Its rules and rectangle
+        // are checked by the same delivered verdicts as every other child.
+        for (const idx of mask) state.cells[idx] = childIdxs[0];
+    } else {
+        const extAdj = externalAdjacencyForParent(state, parentIdx);
+        const winner = chooseInsidePartition(state, childIdxs, mask, extAdj, seed, parentIdx, live.cells);
+        if (!winner) return failure;
+        state.cells = winner.cells;
     }
+    if (!validChildPartition(state, childIdxs, mask, live.cells)) return failure;
 
-    const parentArea = [...mask].length;
-    const areaSum = childRooms.reduce((s, c) => s + (c.area || 0), 0) || 1;
-    for (const c of childRooms) {
-        c.quota = Math.max(1, Math.round(((c.area || areaSum / childRooms.length) / areaSum) * parentArea));
-    }
+    live.rooms = state.rooms;
+    live.cells = state.cells;
+    return null;
+}
 
-    const childIdxs = childRooms.map(c => c.index);
+function chooseInsidePartition(state, childIdxs, mask, extAdj, seed, parentIdx, sourceCells) {
+    const stripe = stripeCandidates(state, childIdxs, mask, extAdj);
     let best = null;
     let satisfiedAttempts = 0;
 
-    for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
-        const rng = mulberry32((seed * 7349 + parentIdx * 131 + attempt) >>> 0);
-        for (const i of mask) {
-            state.cells[i] = -1;
-        }
+    for (let attempt = 0; attempt < 2 * MAX_ATTEMPTS; attempt++) {
+        // Keep the usual candidates first. If none partitions the mask,
+        // leave unrouteable tethers to growth, repair and the final verdict.
+        if (attempt === MAX_ATTEMPTS && (best || stripe)) break;
+        const relaxed = attempt >= MAX_ATTEMPTS;
+        const rng = mulberry32((Math.imul(seed, 7349) + Math.imul(parentIdx, 131) + attempt) >>> 0);
+        for (const i of mask) state.cells[i] = -1;
 
         const seeds = placeInsideSeeds(state, childIdxs, mask, extAdj, rng);
-        if (!seeds) {
-            continue;
-        }
-        for (const [ri, idx] of Object.entries(seeds)) {
-            state.cells[idx] = +ri;
-        }
-        if (!tetherRooms(state, childIdxs, mask, extAdj)) {
-            continue;
-        }
-        if (!growRegions(state, childIdxs, seeds, mask, rng, extAdj)) {
-            continue;
-        }
-        repairInside(state, childIdxs, mask, extAdj);
+        if (!seeds) continue;
+        for (const [ri, idx] of Object.entries(seeds)) state.cells[idx] = +ri;
+        if (!tetherRooms(state, childIdxs, mask, extAdj, relaxed)) continue;
+        if (!growRegions(state, childIdxs, seeds, mask, rng, extAdj)) continue;
+        repair(state, extAdj, mask, childIdxs);
         rectify(state, childIdxs, extAdj, mask);
 
-        const candidate = scoreInsideCandidate(state, childIdxs, extAdj);
-        if (!best || compareCandidates(candidate, best) < 0) {
-            best = candidate;
-        }
-        // first satisfied attempt is often the worst-balanced one (slivers):
-        // keep looking a bounded window for a better-ragged/cheaper layout
-        if (best.unsat === 0 && ++satisfiedAttempts > SATISFIED_LOOKAHEAD) {
-            break;
-        }
+        const candidate = scoreInsideCandidate(state, childIdxs, extAdj, mask, sourceCells);
+        if (candidate && (!best || compareCandidates(candidate, best) < 0)) best = candidate;
+        if (best?.unsat === 0 && ++satisfiedAttempts > SATISFIED_LOOKAHEAD) break;
     }
 
-    const stripe = stripeCandidates(state, childIdxs, mask, extAdj);
     const siblingFlip = (a, b) => state.rooms[a].parent === parentIdx && state.rooms[b].parent === parentIdx;
-    const finalists = best ? [best] : [];
-    if (stripe) {
-        finalists.push(stripe);
-    }
     let winner = null;
-    for (const finalist of finalists) {
+    for (const finalist of [best, stripe]) {
+        if (!finalist) continue;
         state.cells.set(finalist.cells);
-        optimizeBoundary(state, childIdxs, extAdj, siblingFlip);
-        const scored = scoreInsideCandidate(state, childIdxs, extAdj);
-        const improvesScore = !winner || compareCandidates(scored, winner) < 0;
-        const preservesBalance = !winner || scored.balance <= winner.balance + 1e-9;
-        if (improvesScore && preservesBalance) {
+        // Each finalist receives both previous boundary-pass budgets before
+        // scoring. A converged candidate exits at the first unchanged pass.
+        optimizeBoundary(state, childIdxs, extAdj, siblingFlip, 2 * MAX_OPT_PASSES);
+        const scored = scoreInsideCandidate(state, childIdxs, extAdj, mask, sourceCells) ?? finalist;
+        const hard = winner ? compareHardCounts(scored, winner) : -1;
+        if (hard < 0 || (hard === 0 && scored.balance <= winner.balance + 1e-9
+            && compareCandidates(scored, winner) < 0)) {
             winner = scored;
         }
     }
-    if (winner) {
-        state.cells = winner.cells;
-    }
-    return childIdxs;
+    return winner;
 }
 
-// Seeds for children: cross-boundary required connect pins the seed onto a
-// cell adjacent to the external target's region.
+// Prefer seeds within reach of mandatory exterior doors. A seed only starts
+// the region: later growth can span separate doors or use a local alternative.
 function placeInsideSeeds(state, childIdxs, mask, extAdj, rng) {
     const seeds = {};
     const taken = new Set();
@@ -3158,14 +4148,14 @@ function placeInsideSeeds(state, childIdxs, mask, extAdj, rng) {
 
     for (const r of order) {
         const room = state.rooms[r];
-        const extReq = room.rules.filter(c => c.required && c.kind === "connect" && c.externalTargets?.length);
+        const extReq = room.rules.filter(needsExteriorDoor);
 
         // within a few cells of the external target: growth pulls the gap shut
         let cands = [...mask].filter(i => !taken.has(i));
         if (extReq.length) {
             const reach = 3;
-            cands = cands.filter(idx => extReq.every(c => c.externalTargets.some(name => {
-                const set = extAdj[name];
+            const preferred = cands.filter(idx => extReq.every(c => c.externalTargets.some(name => {
+                const set = suppliedRegion(extAdj, name);
                 if (!set) {
                     return false;
                 }
@@ -3176,6 +4166,7 @@ function placeInsideSeeds(state, childIdxs, mask, extAdj, rng) {
                 }
                 return false;
             })));
+            if (preferred.length) cands = preferred;
         }
         if (!cands.length) {
             return null;
@@ -3192,12 +4183,6 @@ function placeInsideSeeds(state, childIdxs, mask, extAdj, rng) {
     return seeds;
 }
 
-function repairInside(state, childIdxs, mask, extAdj) {
-    // reuse the generic repair: it only transfers cells between rooms that
-    // already touch, so it stays within the parent region by construction
-    repair(state, extAdj, mask);
-}
-
 // =============================================================================
 // ASCII rendering
 // =============================================================================
@@ -3207,6 +4192,13 @@ const LETTER_POOL = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456
 function assignLetters(rooms, activeIdxs) {
     const used = new Set();
     const letters = {};
+    if (activeIdxs.length > LETTER_POOL.length) {
+        const width = (activeIdxs.length - 1).toString(36).length;
+        for (let i = 0; i < activeIdxs.length; i++) {
+            letters[activeIdxs[i]] = i.toString(36).toUpperCase().padStart(width, "0");
+        }
+        return letters;
+    }
     for (const r of activeIdxs) {
         const id = rooms[r].id;
         let ch = null;
@@ -3223,8 +4215,8 @@ function assignLetters(rooms, activeIdxs) {
     return letters;
 }
 
-function describeRule(c, rooms) {
-    const name = i => rooms[i]?.id ?? "?";
+function describeRule(c, rooms, geometry) {
+    const name = i => rooms[i] ? roomPath(rooms, i) : "?";
     switch (c.kind) {
         case "at":
             return `${name(c.subject)} at ${c.dirs.join(" ")}`;
@@ -3233,30 +4225,36 @@ function describeRule(c, rooms) {
         case "enclosed":
             return `${name(c.subject)} enclosed`;
         default: {
-            const t = [...(c.targets || []).map(name), ...(c.externalTargets || [])].join(", ");
-            return `${name(c.subject)} ${c.kind}${c.any ? " any" : ""} [${t}]`;
+            const external = (c.externalTargets || []).map(target => {
+                const id = geometry?.externalId(c.subject, target);
+                return id === undefined ? target : name(id);
+            });
+            const t = [...(c.targets || []).map(name), ...external].join(", ");
+            const width = c.kind === "connect" ? ` cwl=${c.origCwl ?? c.cwl ?? 0}` : "";
+            return `${name(c.subject)} ${c.kind}${c.any ? " any" : ""} [${t}]${width}`;
         }
     }
 }
 
-function renderAscii(state, activeIdxs, extAdjByParent) {
+function renderAscii(state, activeIdxs, stats, verdicts) {
     const { W, H, cells, cellW, cellH, rooms } = state;
     const letters = assignLetters(rooms, activeIdxs);
-    const stats = collectStats(state);
+    const tokenWidth = activeIdxs.length > LETTER_POOL.length ? (activeIdxs.length - 1).toString(36).length : 1;
+    const empty = ".".repeat(tokenWidth);
 
     const lines = [];
     lines.push(`Grid ${W}x${H}, cell ${cellW.toFixed(1)} x ${cellH.toFixed(1)} cm   (N = up)`);
     lines.push("");
-    lines.push("  " + "-".repeat(W + 2));
+    lines.push("  " + "-".repeat(W * tokenWidth + 2));
     for (let y = 0; y < H; y++) {
         let row = "";
         for (let x = 0; x < W; x++) {
             const r = cells[y * W + x];
-            row += r < 0 ? "." : letters[r];
+            row += r < 0 ? empty : letters[r];
         }
         lines.push("  |" + row + "|");
     }
-    lines.push("  " + "-".repeat(W + 2));
+    lines.push("  " + "-".repeat(W * tokenWidth + 2));
     lines.push("");
 
     lines.push("Legend (cells / quota):");
@@ -3267,46 +4265,28 @@ function renderAscii(state, activeIdxs, extAdjByParent) {
     }
     lines.push("");
 
-    const req = requiredRules(rooms).filter(c => activeIdxs.includes(c.subject) || rooms[c.subject].childIdxs);
-    let sat = 0;
-    const ruleLines = [];
-    for (const c of req) {
-        const subj = rooms[c.subject];
-        const ok = subj.childIdxs
-            ? connectSatisfiedFromRegion(state, c, unionCells(state, subj.childIdxs), extAdjByParent[c.subject])
-            : ruleSatisfied(c, state, collectStats(state), subj.parent >= 0 ? extAdjByParent[subj.parent] : undefined);
-        if (ok) {
-            sat++;
-        }
-        ruleLines.push(`  ${ok ? "OK " : "XX "} ${describeRule(c, rooms)}`);
-    }
-    lines.push(`Required rules: ${sat}/${req.length} satisfied`);
-    lines.push(...ruleLines);
-
-    const requiredShapes = activeIdxs.filter(roomIdx => rooms[roomIdx].shapeRequired);
-    if (requiredShapes.length) {
-        const shapeLines = requiredShapes.map(roomIdx => {
-            const ok = isRectangle(state, roomIdx);
-            return `  ${ok ? "OK " : "XX "} ${rooms[roomIdx].id} shape rect required`;
-        });
-        const shapeSat = requiredShapes.length - requiredShapeViolations(state, requiredShapes).length;
+    const { ruleRows, shapeRows, failedRules, failedShapes } = verdicts;
+    lines.push(`Required rules: ${ruleRows.length - failedRules}/${ruleRows.length} satisfied`);
+    for (const row of ruleRows) lines.push(`  ${row.ok ? "OK " : "XX "} ${row.text}`);
+    if (shapeRows.length) {
         lines.push("");
-        lines.push(`Required shapes: ${shapeSat}/${requiredShapes.length} satisfied`);
-        lines.push(...shapeLines);
+        lines.push(`Required shapes: ${shapeRows.length - failedShapes}/${shapeRows.length} satisfied`);
+        for (const row of shapeRows) lines.push(`  ${row.ok ? "OK " : "XX "} ${row.text}`);
     }
 
     return lines.join("\n");
 }
 
-// Required shape violations are a veto whenever a shape-valid candidate
-// exists. Legacy candidates all have shapeUnsat=0, preserving old ranking.
-// Attempt number breaks ties so shortlist order never depends on insertion.
+function compareHardCounts(a, b) {
+    return ((a.shapeUnsat ?? 0) - (b.shapeUnsat ?? 0)) || (a.unsat - b.unsat);
+}
+
+// Coarse ties use the attempt number. Exact inside ties keep the incumbent.
 function compareCandidates(a, b) {
-    return ((a.shapeUnsat || 0) - (b.shapeUnsat || 0))
-        || (a.unsat - b.unsat)
+    return compareHardCounts(a, b)
         || (a.ragged - b.ragged)
         || (a.cost - b.cost)
-        || (a.attempt - b.attempt);
+        || ((a.attempt ?? 0) - (b.attempt ?? 0));
 }
 
 function addCandidate(list, cand) {
@@ -3320,11 +4300,18 @@ const _internals = {
     compareCandidates,
     addCandidate,
     COARSE_SHORTLIST,
+    cwlCells,
+    growthConnectionDemand,
+    requiredRules,
+    projectedSeedRules,
     requiredShapeViolations,
     compileRooms,
     makeWarningSink,
     warnIgnoredConfig,
     makeState,
+    placeSeeds,
+    paintSpine,
+    tetherRooms,
     collectStats,
     softCost,
     tryTransfer,
@@ -3337,8 +4324,9 @@ const _internals = {
     trySlide,
     optimizeBoundary,
     unsatisfiedRequired,
+    externalAdjacencyForParent,
     straightSharedRun,
-    straightHubRun,
+    straightFrontageRun,
     frontageShortfall,
     unionCells,
     connectSatisfiedFromRegion,
@@ -3346,6 +4334,10 @@ const _internals = {
     bandLineCounts,
     regionConnected,
     stripeCandidates,
+    solveInside,
+    repair,
+    validChildPartition,
+    hasRequiredShape,
     finalPolishQuality,
     compareFinalPolishQuality,
     polishWinningLayout,
@@ -3354,17 +4346,126 @@ const _internals = {
     bestFinalPolishCandidate,
     bestCompoundFinalPolishCandidate,
     deliveredRequiredViolationCount,
+    deliveredRequirements,
+    isRectangleInStats,
 };
 
 // =============================================================================
 // Main entry
 // =============================================================================
 
-function optimizeGridOnce(parsed, opts = {}) {
+// A child with a genuine local alternative needs no exterior reservation.
+// Local names shadow outer names exactly as they do during child compilation.
+function childExteriorTargets(rule, any, child, locals, parent, outer) {
+    const declared = rule.target;
+    const names = Array.isArray(declared) ? declared : [declared];
+    const exterior = new Set();
+    for (const name of names) {
+        const local = locals.get(name);
+        if (local !== undefined) {
+            if (any && local !== child) return [];
+        } else {
+            const target = outer.get(name);
+            if (target !== undefined && target !== parent) exterior.add(target);
+        }
+    }
+    return [...exterior];
+}
+
+// Only freshly collected target lists pass here. Singletons use their index
+// directly; a choice key is independent of operand order and repetitions.
+function frontageFamilyKey(targets) {
+    return targets.length === 1 ? targets[0] : targets.sort((a, b) => a - b).join(",");
+}
+
+function prepareParentFrontage(rooms) {
+    const outer = new Map(rooms.map(room => [room.id, room.index]));
+    const byParent = new Map();
+    for (const parent of rooms) {
+        if (!parent.inside?.modules.length) continue;
+        const kids = parent.inside.modules;
+        const locals = new Map(kids.map((child, i) => [child.id, i]));
+        const families = new Map();
+        const exactNeeds = new Map();
+        for (const [i, child] of kids.entries()) {
+            const peaks = new Map();
+            const reserve = (targets, width) => {
+                const key = frontageFamilyKey(targets);
+                let guide = families.get(key);
+                if (!guide) {
+                    guide = { targets: new Set(targets), cwl: Infinity, widest: 0, need: 0 };
+                    families.set(key, guide);
+                }
+                peaks.set(guide, Math.max(peaks.get(guide) ?? 0, width));
+            };
+            for (const rule of child.rules ?? []) {
+                if (rule.type !== "connect" || !rule.required || !rule.crossBoundary || rule.subjectAny) continue;
+                const any = rule.any;
+                const targets = childExteriorTargets(rule, any, i, locals, parent.index, outer);
+                if (!targets.length) continue;
+                const width = rule.cwl ?? parent.inside.config.cwl ?? 0;
+                if (!(width > 0)) continue;
+                if (any && targets.length > 1) reserve(targets, width);
+                else for (const target of targets) reserve([target], width);
+            }
+            for (const [guide, width] of peaks) {
+                addFrontageDemand(guide, width, exactNeeds);
+                guide.cwl = Math.min(guide.cwl, width);
+                guide.widest = Math.max(guide.widest, width);
+            }
+        }
+        if (!families.size) continue;
+        parent.frontageGuides = [...families.values()];
+        for (const guide of parent.frontageGuides) {
+            const exact = exactNeeds.get(guide);
+            if (exact !== undefined) {
+                guide.needUnits = "0x" + exact.toString(16);
+                if (Number.isFinite(guide.need)) {
+                    const error = Math.abs(guide.need - frontageBinaryValue(exact, 1074));
+                    if (error > 0) guide.needError = error;
+                }
+            }
+        }
+        parent.extKidTopShare = childAreaShares(kids).reduce((largest, share) => Math.max(largest, share), 0);
+        byParent.set(parent.index, families);
+    }
+    if (!byParent.size) return;
+    for (const room of rooms) {
+        const families = byParent.get(room.index);
+        for (const rule of room.rules) {
+            if (rule.kind !== "connect" || !rule.required) continue;
+            const choices = rule.any && families ? rule.targets.filter(t => t !== room.index) : [];
+            const family = choices.length > 1 ? families.get(frontageFamilyKey(choices)) : undefined;
+            for (const t of rule.targets) {
+                if (t === room.index) continue;
+                const outgoing = families?.get(t), incoming = byParent.get(t)?.get(room.index);
+                // The pair is symmetric. Each compulsory child door must fit
+                // on some single run; different children may use other runs.
+                const width = Math.max(outgoing?.widest ?? 0, incoming?.widest ?? 0);
+                if (width > rule.cwl) {
+                    rule.origCwl = rule.cwl;
+                    if (rule.targets.length === 1 && !rule.externalTargets.length) rule.cwl = width;
+                    else (rule.targetCwls ??= new Map()).set(t, width);
+                }
+                // Retain the normalized shared-length gradient for this pair
+                // or an exactly matched exterior choice. The summed width
+                // only affects price; native and construction checks use their
+                // own widths even when a family distributes across opponents.
+                let guide = outgoing;
+                if (greaterFrontageDemand(incoming, guide)) guide = incoming;
+                if (greaterFrontageDemand(family, guide)) guide = family;
+                const requested = Math.max(rule.cwl, width);
+                if (guide && (guide.needUnits === undefined ? guide.need > requested : Number.isFinite(requested)
+                    && BigInt(guide.needUnits) > limitUnits(requested))) (rule.frontageByTarget ??= new Map()).set(t, guide);
+            }
+        }
+    }
+}
+
+function optimizeGridOnce(parsed, opts, limits, seed, observe) {
     const config = parsed.config;
     const warnings = [];
     const warn = makeWarningSink(warnings);
-    const seed = opts.seed ?? config.seed ?? 42;
 
     warnIgnoredConfig(parsed, warn);
 
@@ -3374,45 +4475,12 @@ function optimizeGridOnce(parsed, opts = {}) {
     // usual DSLs and kept only as an escape hatch for larger pools.
     const lookahead = opts.lookahead ?? CHEAP_LOOKAHEAD;
 
-    const rooms = compileRooms(parsed.modules, config, warnings, { warn });
-
-    // children with required cross-boundary connects each need cwl of contact
-    // through the parent's border — widen the parent's own connect demand so
-    // the outer solve reserves enough shared wall
-    for (const room of rooms) {
-        if (!room.inside) {
-            continue;
-        }
-        const extKidCwls = room.inside.modules.map(module => {
-            const requiredCwls = (module.rules || [])
-                .filter(rule => rule.type === "connect" && rule.required && rule.crossBoundary && !rule.subjectAny)
-                .map(rule => rule.cwl ?? room.inside.config.cwl ?? config.cwl ?? 0);
-            return requiredCwls.length ? Math.max(...requiredCwls) : 0;
-        }).filter(cwl => cwl > 0);
-        if (!extKidCwls.length) {
-            continue;
-        }
-        room.extKidNeed = extKidCwls.reduce((sum, cwl) => sum + cwl, 0);
-        room.extKidCwl = Math.min(...extKidCwls);
-
-        // largest child's quota share, mirroring solveInside's quota formula —
-        // the shortfall must be known BEFORE the inside solve computes quotas
-        const kids = room.inside.modules;
-        const areaSum = kids.reduce((s, m) => s + (m.area || 0), 0) || 1;
-        room.extKidTopShare = Math.max(...kids.map(m =>
-            (m.area || areaSum / kids.length) / areaSum));
-
-        for (const c of room.rules) {
-            if (c.kind === "connect" && c.required) {
-                // original (pre-bump) cwl, kept for the parent's own-rule
-                // re-check against its children's cell union (see
-                // connectSatisfiedFromRegion) — the bumped value is only the
-                // outer solve's frontage-reservation demand, not a door width
-                c.origCwl = c.cwl;
-                c.cwl = Math.max(c.cwl, room.extKidNeed);
-            }
-        }
+    const rooms = compileRooms(parsed.modules, config, warnings, { warn, limits });
+    if (rooms.length > MAX_COARSE_CELLS) {
+        return { error: `grid: ${rooms.length} root rooms exceed the coarse capacity of ${MAX_COARSE_CELLS} cells`, warnings, seed };
     }
+
+    prepareParentFrontage(rooms);
 
     const outerIdxs = rooms.map((_, i) => i);
 
@@ -3422,7 +4490,7 @@ function optimizeGridOnce(parsed, opts = {}) {
         for (const c of room.rules) {
             if (c.kind === "connect" && c.required) {
                 for (const t of c.targets) {
-                    indeg[t]++;
+                    if (t !== c.subject) indeg[t]++;
                 }
             }
         }
@@ -3432,12 +4500,10 @@ function optimizeGridOnce(parsed, opts = {}) {
     const nonHubIdxs = outerIdxs.filter(i => !hubSet.has(i));
     let satisfiedAttempts = 0;
 
-    // rectangular by default; hubs (hallway spines) stay free-form unless the
-    // room says otherwise; 'shapes free' restores polyomino mode globally
-    for (const r of rooms) {
-        const dflt = !config.shapeRequired && (hubSet.has(r.index) || config.shapes === "free") ? "free" : "rect";
-        r.rect = (r.shape ?? dflt) === "rect";
-        r.shapeRequired = r.shape !== "free" && (r.shapeRequired || !!config.shapeRequired);
+    // An unqualified hub defaults to free-form circulation.
+    for (const index of hubIdxs) {
+        const room = rooms[index];
+        if (room.shape === undefined && !room.shapeRequired) room.rect = false;
     }
     let best = null;
 
@@ -3460,19 +4526,19 @@ function optimizeGridOnce(parsed, opts = {}) {
         }
         const mode = attempt < spinePhase ? "spine"
             : attempt < spinePhase + MAX_ATTEMPTS ? "staged" : "relaxed";
-        const rng = mulberry32((seed * 9301 + attempt * 49297) >>> 0);
+        const rng = mulberry32((Math.imul(seed, 9301) + Math.imul(attempt, 49297)) >>> 0);
 
         // canvas is ignored: grid dims (and so the plan's aspect) are sampled
         // per attempt, quotas and square cell size come from real areas alone
         const [W, H] = GRID_DIMS[Math.floor(rng() * GRID_DIMS.length)];
         const stateRooms = rooms.map(r => ({ ...r, rules: r.rules }));
-        const totalRealArea = computeQuotas(stateRooms, W * H);
-        const cellEdge = Math.sqrt(totalRealArea / (W * H));
+        const cellEdge = computeQuotas(stateRooms, W * H);
+        if (cellEdge === null) continue;
         const state = makeState(W, H, cellEdge, cellEdge, stateRooms);
         for (const i of hubIdxs) {
             state.rooms[i].isHub = true;
         }
-        state._dbg = !!opts.debug;
+        state._dbg = observe && !!opts.debug;
         const fullMask = new Set(Array.from({ length: W * H }, (_, i) => i));
 
         if (mode === "spine") {
@@ -3480,7 +4546,7 @@ function optimizeGridOnce(parsed, opts = {}) {
             state.anchorCells = new Set();
             state.spine = paintSpine(state, hubIdxs, rng);
             if (!state.spine) {
-                if (opts.debug) console.error(`attempt ${attempt}: spine paint failed`);
+                if (observe && opts.debug) console.error(`attempt ${attempt}: spine paint failed`);
                 continue;
             }
             assignSides(state, nonHubIdxs);
@@ -3490,22 +4556,22 @@ function optimizeGridOnce(parsed, opts = {}) {
 
             // stage A: hub spine seeded and grown to quota first
             if (hubIdxs.length) {
-                const hubSeeds = placeSeeds(hubIdxs, state, rng);
+                const hubSeeds = placeSeeds(hubIdxs, state, rng, mode === "relaxed");
                 if (!hubSeeds) {
-                    if (opts.debug) console.error(`attempt ${attempt}: hub seeding failed`);
+                    if (observe && opts.debug) console.error(`attempt ${attempt}: hub seeding failed`);
                     continue;
                 }
                 if (!growRegions(state, hubIdxs, hubSeeds, fullMask, rng, undefined, true)) {
-                    if (opts.debug) console.error(`attempt ${attempt}: hub growth failed`);
+                    if (observe && opts.debug) console.error(`attempt ${attempt}: hub growth failed`);
                     continue;
                 }
             }
         }
 
         // stage B: dependents seed near the spine, tether corridors, then grow
-        const seeds = placeSeeds(nonHubIdxs, state, rng);
+        const seeds = placeSeeds(nonHubIdxs, state, rng, mode === "relaxed");
         if (!seeds) {
-            if (opts.debug) console.error(`attempt ${attempt}: dependent seeding failed`);
+            if (observe && opts.debug) console.error(`attempt ${attempt}: dependent seeding failed`);
             continue;
         }
         for (const [r, idx] of Object.entries(seeds)) {
@@ -3537,23 +4603,23 @@ function optimizeGridOnce(parsed, opts = {}) {
         const tetherOk = tetherRooms(state, nonHubIdxs, fullMask, undefined, mode === "relaxed");
         state.seedPockets = null;
         if (!tetherOk) {
-            if (opts.debug) console.error(`attempt ${attempt}: tethering failed`);
+            if (observe && opts.debug) console.error(`attempt ${attempt}: tethering failed`);
             continue;
         }
-        const trace = opts.debugDump === attempt;
+        const trace = observe && opts.debugDump === attempt;
         if (trace) dumpCoarse(state, `attempt ${attempt} after tether:`);
         if (!growRegions(state, nonHubIdxs, seeds, fullMask, rng, undefined, false, outerIdxs)) {
-            if (opts.debug) console.error(`attempt ${attempt}: dependent growth failed`);
+            if (observe && opts.debug) console.error(`attempt ${attempt}: dependent growth failed`);
             continue;
         }
         if (trace) dumpCoarse(state, `attempt ${attempt} after growth:`);
-        opts.stageHook?.("growth", attempt, state, outerIdxs);
+        if (observe) opts.stageHook?.("growth", attempt, state, outerIdxs);
         repair(state);
         if (trace) dumpCoarse(state, `attempt ${attempt} after repair:`);
-        opts.stageHook?.("repair", attempt, state, outerIdxs);
+        if (observe) opts.stageHook?.("repair", attempt, state, outerIdxs);
         rectify(state, outerIdxs);
         if (trace) dumpCoarse(state, `attempt ${attempt} after rectify:`);
-        opts.stageHook?.("rectify", attempt, state, outerIdxs);
+        if (observe) opts.stageHook?.("rectify", attempt, state, outerIdxs);
 
         const ruleUnsat = unsatisfiedRequired(state);
         const shapeUnsat = requiredShapeViolations(state, outerIdxs);
@@ -3563,7 +4629,7 @@ function optimizeGridOnce(parsed, opts = {}) {
         // rect-room in the kept attempt ships ragged — select it away while
         // the attempt pool is healthy (lexicographic, between unsat and cost)
         const ragged = outerIdxs.filter(r => state.rooms[r].rect && !isRectangle(state, r)).length;
-        if (opts.debug) {
+        if (observe && opts.debug) {
             const descriptions = [
                 ...ruleUnsat.map(c => describeRule(c, state.rooms)),
                 ...shapeUnsat.map(r => `${state.rooms[r].id} shape rect required`),
@@ -3586,8 +4652,9 @@ function optimizeGridOnce(parsed, opts = {}) {
 
     if (!pool.length) {
         return {
-            error: "grid: no coarse solution found (seed placement failed on every attempt)",
+            error: "grid: no coarse solution found within the construction attempt budget",
             warnings,
+            seed,
         };
     }
 
@@ -3598,7 +4665,7 @@ function optimizeGridOnce(parsed, opts = {}) {
     // reorder the shortlist, so every finalist is rescored afterwards.
     for (const cand of pool) {
         optimizeBoundary(cand.state, outerIdxs, undefined, () => true);
-        if (opts.debugDump === cand.attempt) dumpCoarse(cand.state, `attempt ${cand.attempt} after coarse rebalance:`);
+        if (observe && opts.debugDump === cand.attempt) dumpCoarse(cand.state, `attempt ${cand.attempt} after coarse rebalance:`);
         cand.shapeUnsat = requiredShapeViolations(cand.state, outerIdxs).length;
         cand.unsat = unsatisfiedRequired(cand.state).length + cand.shapeUnsat;
         cand.ragged = outerIdxs.filter(r => cand.state.rooms[r].rect && !isRectangle(cand.state, r)).length;
@@ -3618,115 +4685,151 @@ function optimizeGridOnce(parsed, opts = {}) {
 
     // refinement: subdivide + greedy boundary optimization among outer rooms
     const outerFlip = (a, b) => state.rooms[a].parent === -1 && state.rooms[b].parent === -1;
-    opts.stageHook?.("coarse-best", best.attempt, state, outerIdxs);
+    if (observe) opts.stageHook?.("coarse-best", best.attempt, state, outerIdxs);
     for (let level = 0; level < REFINE_LEVELS; level++) {
         subdivide(state);
         optimizeBoundary(state, outerIdxs, undefined, outerFlip);
-        opts.stageHook?.(`refine-${level}`, best.attempt, state, outerIdxs);
+        if (observe) opts.stageHook?.(`refine-${level}`, best.attempt, state, outerIdxs);
     }
 
     // inside blocks at final resolution
-    const extAdjByParent = {};
     let activeIdxs = outerIdxs.slice();
     const insideQueue = outerIdxs.slice();
-    while (insideQueue.length) {
-        const r = insideQueue.shift();
+    for (let next = 0; next < insideQueue.length; next++) {
+        const r = insideQueue[next];
         if (!state.rooms[r].inside) {
             continue;
         }
-        const childIdxs = solveInside(state, r, warnings, seed, warn);
+        const error = solveInside(state, r, warnings, seed, warn, limits);
+        if (error) return { error, warnings, seed };
+        const childIdxs = state.rooms[r].childIdxs;
+        if (!childIdxs) continue;
         activeIdxs = activeIdxs.filter(i => i !== r).concat(childIdxs);
-        // marks r as a replaced parent: its own required rules are re-checked
-        // against the union of these children's cells (see
-        // connectSatisfiedFromRegion) instead of being silently dropped
-        state.rooms[r].childIdxs = childIdxs;
-
-        const extAdj = {};
-        for (const ci of childIdxs) {
-            for (const rule of state.rooms[ci].rules) {
-                for (const name of rule.externalTargets || []) {
-                    if (!extAdj[name]) {
-                        const outer = state.rooms.find(x => x.id === name && x.parent === state.rooms[r].parent);
-                        if (outer) {
-                            extAdj[name] = new Set();
-                            for (let i = 0; i < state.cells.length; i++) {
-                                if (state.cells[i] === outer.index) {
-                                    extAdj[name].add(i);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        extAdjByParent[r] = extAdj;
-
-        const siblingFlip = (a, b) => state.rooms[a].parent === r && state.rooms[b].parent === r;
-        optimizeBoundary(state, childIdxs, extAdj, siblingFlip);
-        opts.stageHook?.(`inside-${state.rooms[r].id}`, best.attempt, state, activeIdxs);
+        if (observe) opts.stageHook?.(`inside-${state.rooms[r].id}`, best.attempt, state, activeIdxs, r);
         insideQueue.push(...childIdxs);
     }
 
     polishWinningLayout(state, activeIdxs);
-    for (let r = 0; r < state.rooms.length; r++) {
-        if (state.rooms[r].childIdxs) {
-            extAdjByParent[r] = externalAdjacencyForParent(state, r);
-        }
-    }
-    opts.stageHook?.("final-polish", best.attempt, state, activeIdxs);
-    opts.stageHook?.("final", best.attempt, state, activeIdxs);
+    if (observe) opts.stageHook?.("final-polish", best.attempt, state, activeIdxs);
+    if (observe) opts.stageHook?.("final", best.attempt, state, activeIdxs);
 
-    const ascii = renderAscii(state, activeIdxs, extAdjByParent);
-    const unsatRules = requiredRules(state.rooms)
-        .filter(c => activeIdxs.includes(c.subject) || state.rooms[c.subject].childIdxs)
-        .filter(c => {
-            const subj = state.rooms[c.subject];
-            if (subj.childIdxs) {
-                return !connectSatisfiedFromRegion(state, c, unionCells(state, subj.childIdxs), extAdjByParent[c.subject]);
-            }
-            const parent = subj.parent;
-            return !ruleSatisfied(c, state, collectStats(state), parent >= 0 ? extAdjByParent[parent] : undefined);
-        });
-    const unsatShapes = requiredShapeViolations(state, activeIdxs);
-
+    const stats = collectStats(state);
+    const verdicts = deliveredRequirements(state, activeIdxs, stats, true);
     return {
         state,
         activeIdxs,
-        ascii,
+        ascii: renderAscii(state, activeIdxs, stats, verdicts),
         attempt: best.attempt,
-        shapeUnsatisfied: unsatShapes.length,
-        unsatisfied: [
-            ...unsatRules.map(c => describeRule(c, state.rooms)),
-            ...unsatShapes.map(roomIdx => `${state.rooms[roomIdx].id} shape rect required`),
-        ],
+        shapeUnsatisfied: verdicts.failedShapes,
+        requiredTotal: verdicts.ruleRows.length + verdicts.shapeRows.length,
+        unsatisfied: [...verdicts.ruleRows, ...verdicts.shapeRows].filter(row => !row.ok).map(row => row.text),
         warnings,
+        seed,
     };
 }
 
+const verifiedArraySome = new WeakSet();
+
+function isArraySome(method) {
+    if (typeof method !== "function") return false;
+    if (verifiedArraySome.has(method)) return true;
+    // A native method can come from another realm. Match native function
+    // syntax without depending on the engine's whitespace or calling user code.
+    if (!/^function\s+some\s*\(\s*\)\s*\{\s*\[\s*native\s+code\s*\]\s*\}$/.test(Function.prototype.toString.call(method))) return false;
+    // Typed-array `some` has the same spelling but rejects ordinary arrays.
+    try {
+        if (Reflect.apply(method, [], [Boolean]) !== false) return false;
+    } catch { return false; }
+    verifiedArraySome.add(method);
+    return true;
+}
+
 function hasRequiredShape(config, modules) {
-    return !!config.shapeRequired || modules.some(module =>
-        module.shapeRequired || (module.inside && hasRequiredShape(module.inside.config, module.inside.modules)));
+    function recursive(config, modules) {
+        return modules.some(room => roomRequiresRectangle(room, config)
+            || (room.inside && recursive(room.inside.config, room.inside.modules)));
+    }
+    function* visit(config, modules, visitChild) {
+        // A programmatic list can supply its own synchronous predicate method.
+        // Its callback decides when a child must be inspected.
+        const some = modules.some;
+        if (!isArraySome(some)) {
+            return Reflect.apply(some, modules, [room => roomRequiresRectangle(room, config) ||
+                (room.inside && visitChild({ room, config: room.inside.config, inside: room.inside }))]);
+        }
+        // Array#some captures the length at entry and skips missing indices.
+        const list = Object(modules);
+        const length = Math.min(Math.floor(+list.length), Number.MAX_SAFE_INTEGER);
+        for (let i = 0; i < length; i++) {
+            if (!(i in list)) continue;
+            const room = list[i];
+            if (roomRequiresRectangle(room, config)) return true;
+            if (room.inside) {
+                const required = yield { room, config: room.inside.config, inside: room.inside };
+                if (required) return true;
+            }
+        }
+        return false;
+    }
+    return walkInsideScopes(config, modules, visit, recursive);
+}
+
+function invalidRoomArea(modules) {
+    function recursive(modules) {
+        for (const room of modules) {
+            if (room.area !== undefined && (!Number.isFinite(room.area) || room.area <= 0)) {
+                return `grid: room '${room.id}' area must be finite and greater than zero`;
+            }
+            if (room.inside) {
+                const error = recursive(room.inside.modules);
+                if (error) return error;
+            }
+        }
+        return null;
+    }
+    function* visit(_config, modules) {
+        for (const room of modules) {
+            if (room.area !== undefined && (!Number.isFinite(room.area) || room.area <= 0)) {
+                return `grid: room '${room.id}' area must be finite and greater than zero`;
+            }
+            if (room.inside) {
+                const error = yield { room, inside: room.inside };
+                if (error) return error;
+            }
+        }
+    }
+    return walkInsideScopes(undefined, modules, visit, (_config, children) => recursive(children)) ?? null;
 }
 
 function optimizeGrid(parsed, opts = {}) {
-    if (opts.debug || opts.debugDump !== undefined || opts.stageHook) {
-        return optimizeGridOnce(parsed, opts);
-    }
+    const areaError = invalidRoomArea(parsed.modules);
+    if (areaError) return { error: areaError, warnings: [] };
+    const limits = geometryLimitInputs();
+    // Decide the observation policy once. Inactive instrumentation must not
+    // invoke getters throughout ordinary retries or their hot loops.
+    const observeSingleStream = opts.debug || opts.debugDump !== undefined || opts.stageHook;
     const initialSeed = opts.seed ?? parsed.config.seed ?? 42;
-    const retryLimit = hasRequiredShape(parsed.config, parsed.modules)
+    if (observeSingleStream) {
+        return optimizeGridOnce(parsed, opts, limits, initialSeed, true);
+    }
+    const retryLimit = parsed.modules.length > MAX_COARSE_CELLS ? 0 : hasRequiredShape(parsed.config, parsed.modules)
         ? REQUIRED_SHAPE_SEED_RETRIES
         : REQUIRED_SEED_RETRIES;
     let best = null;
     for (let offset = 0; offset <= retryLimit; offset++) {
-        const result = optimizeGridOnce(parsed, { ...opts, seed: initialSeed + offset });
-        result.seed = initialSeed + offset;
+        // Retry offsets belong to the generator's uint32 domain. Preserve the
+        // authored seed spelling when its numeric sum still names that stream.
+        const stream = ((initialSeed >>> 0) + offset) >>> 0;
+        const ordinarySeed = initialSeed + offset;
+        const seed = (ordinarySeed >>> 0) === stream ? ordinarySeed : stream;
+        const result = optimizeGridOnce(parsed, opts, limits, seed, false);
         if (result.error) {
             if (!best) {
                 best = result;
             }
             continue;
         }
-        const score = softCost(result.state, result.activeIdxs);
+        const score = softCost(result.state, result.activeIdxs, undefined, undefined, true);
         const candidate = {
             result,
             shapeUnsatisfied: result.shapeUnsatisfied,
@@ -3756,51 +4859,85 @@ function roomPath(rooms, roomIdx) {
     return ids.reverse().join(" / ");
 }
 
-function roomParts(state, roomIdx) {
-    const parts = [];
+// Keep integer endpoints until every vertically adjacent row is merged. A
+// single board pass preserves each owner's first-encounter part order.
+function gridParts(state, activeIdxs) {
+    const { W, H, cellW, cellH, cells } = state;
+    const regions = new Map(activeIdxs.map(owner => [owner,
+        { parts: [], x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity }]));
     let previousRuns = new Map();
-    for (let y = 0; y < state.H; y++) {
+    for (let y = 0; y < H; y++) {
         const currentRuns = new Map();
-        let x = 0;
-        while (x < state.W) {
-            if (state.cells[y * state.W + x] !== roomIdx) {
-                x++;
-                continue;
+        let start = 0, owner = cells[y * W];
+        for (let x = 1; x <= W; x++) {
+            const next = x < W ? cells[y * W + x] : undefined;
+            if (x < W && next === owner) continue;
+            const region = regions.get(owner);
+            if (region) {
+                const key = `${owner}:${start}:${x}`;
+                let part = previousRuns.get(key);
+                if (part) part.y1 = y + 1;
+                else {
+                    part = { x0: start, y0: y, x1: x, y1: y + 1 };
+                    region.parts.push(part);
+                }
+                currentRuns.set(key, part);
+                region.x0 = Math.min(region.x0, start);
+                region.y0 = Math.min(region.y0, y);
+                region.x1 = Math.max(region.x1, x);
+                region.y1 = y + 1;
             }
-            const x0 = x;
-            while (x < state.W && state.cells[y * state.W + x] === roomIdx) {
-                x++;
-            }
-            const key = `${x0}:${x}`;
-            let part = previousRuns.get(key);
-            if (part) {
-                part.h += state.cellH;
-            } else {
-                part = {
-                    x: x0 * state.cellW,
-                    y: y * state.cellH,
-                    w: (x - x0) * state.cellW,
-                    h: state.cellH,
-                };
-                parts.push(part);
-            }
-            currentRuns.set(key, part);
+            owner = next;
+            start = x;
         }
         previousRuns = currentRuns;
     }
-    return parts;
+    // Identical captured integer-index/pitch products give identical rounded
+    // edges without allocating a dense coordinate array for a long solid bar.
+    for (const region of regions.values()) {
+        const parts = [];
+        for (const run of region.parts) {
+            const pending = [run];
+            while (pending.length) {
+                const part = pending.pop();
+                const x = part.x0 * cellW, y = part.y0 * cellH;
+                const xe = part.x1 * cellW, ye = part.y1 * cellH;
+                const w = xe - x, h = ye - y;
+                // Some rounded endpoint pairs cannot be expressed as one x/w
+                // or y/h pair. Split only that axis at an actual grid line.
+                // Each split reduces the integer span; cells bound the output.
+                if (x + w !== xe && part.x1 - part.x0 > 1) {
+                    const mid = Math.floor((part.x0 + part.x1) / 2);
+                    pending.push({ ...part, x0: mid }, { ...part, x1: mid });
+                } else if (y + h !== ye && part.y1 - part.y0 > 1) {
+                    const mid = Math.floor((part.y0 + part.y1) / 2);
+                    pending.push({ ...part, y0: mid }, { ...part, y1: mid });
+                } else parts.push({ x, y, w, h });
+            }
+        }
+        region.parts = parts;
+        region.x0 *= cellW;
+        region.y0 *= cellH;
+        region.x1 *= cellW;
+        region.y1 *= cellH;
+    }
+    return regions;
+}
+
+function gridMidpoint(lo, hi) {
+    const sum = lo + hi;
+    return Number.isFinite(sum) ? sum / 2 : lo / 2 + hi / 2;
 }
 
 function gridResultToLayout(result, parserWarnings = []) {
     const { state, activeIdxs } = result;
     const breakdown = {};
-    const cost = softCost(state, activeIdxs, undefined, breakdown);
+    const cost = softCost(state, activeIdxs, undefined, breakdown, true);
+    const regions = gridParts(state, activeIdxs);
     const rooms = activeIdxs.map(roomIdx => {
-        const parts = roomParts(state, roomIdx);
-        const x = Math.min(...parts.map(part => part.x));
-        const y = Math.min(...parts.map(part => part.y));
-        const xe = Math.max(...parts.map(part => part.x + part.w));
-        const ye = Math.max(...parts.map(part => part.y + part.h));
+        // A single public bounding box is rounded from authoritative lattice
+        // extrema. Its parts retain exact reconstructible shared endpoints.
+        const { parts, x0: x, y0: y, x1: xe, y1: ye } = regions.get(roomIdx);
         return {
             id: `grid-room-${roomIdx}`,
             sourceId: state.rooms[roomIdx].id,
@@ -3809,8 +4946,8 @@ function gridResultToLayout(result, parserWarnings = []) {
             y,
             w: xe - x,
             h: ye - y,
-            centerX: (x + xe) / 2,
-            centerY: (y + ye) / 2,
+            centerX: gridMidpoint(x, xe),
+            centerY: gridMidpoint(y, ye),
             parts,
         };
     });
@@ -3839,4 +4976,7 @@ function gridResultToLayout(result, parserWarnings = []) {
 
 if (typeof module !== "undefined" && module.exports) {
     module.exports = { optimizeGrid, gridResultToLayout, _internals };
+} else {
+    Object.assign(globalThis, { optimizeGrid, gridResultToLayout, _internals });
 }
+})();

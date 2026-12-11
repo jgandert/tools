@@ -1,58 +1,55 @@
-// run_grid.js — run the grid optimizer on a DSL file and print the ASCII result.
 // Usage: bun run_grid.js [dslFile] [--seed N] [--thorough]
-// --thorough evaluates the whole attempt pool (~2-3x slower, better balance).
-// Default DSL: bench/user.dsl
+// --thorough widens the coarse satisfied-attempt lookahead.
+const { readFileSync } = require("node:fs");
+const path = require("node:path");
+const { parseDSL } = require("./parser.js");
+const { optimizeGrid } = require("./grid_optimizer.js");
+const { parseSeedArgs } = require("./bench/seed_args.js");
 
-import { readFileSync } from "fs";
-import { parseDSL } from "./parser.js";
-import { optimizeGrid } from "./grid_optimizer.js";
-
-const args = process.argv.slice(2);
-let dslFile = `${import.meta.dir}/bench/user.dsl`;
-let seed;
-let lookahead;
-
-for (let i = 0; i < args.length; i++) {
-    if (args[i] === "--seed") {
-        seed = parseInt(args[++i], 10);
-    } else if (args[i] === "--thorough") {
-        lookahead = 999;
-    } else {
-        dslFile = args[i];
+function main(args) {
+    let dslFile, seed, lookahead;
+    let options = true;
+    for (let i = 0; i < args.length; i++) {
+        const arg = args[i];
+        if (options && arg === "--") {
+            options = false;
+        } else if (options && arg === "--seed") {
+            if (++i === args.length) throw new Error("--seed requires an integer");
+            [seed] = parseSeedArgs([args[i]]);
+        } else if (options && arg === "--thorough") {
+            lookahead = 999;
+        } else if (options && arg.startsWith("-")) {
+            throw new Error(`Unknown option: ${arg}`);
+        } else if (dslFile !== undefined) {
+            throw new Error("Expected at most one DSL file");
+        } else {
+            dslFile = arg;
+        }
     }
-}
 
-const dsl = readFileSync(dslFile, "utf8");
-const parsed = parseDSL(dsl);
-
-if (parsed.errors.length) {
-    console.error("DSL errors:");
-    for (const e of parsed.errors) {
-        console.error("  " + e);
+    const dsl = readFileSync(dslFile ?? path.join(__dirname, "bench", "user.dsl"), "utf8");
+    // The final root directive selects grid diagnostics without shifting source lines.
+    const parsed = parseDSL(dsl + "\nalgo grid");
+    if (parsed.errors.length) {
+        // An unfinished scope can capture the appended directive. Diagnose authored text only.
+        const { errors } = parseDSL(dsl);
+        throw new Error("DSL errors:\n" + errors.join("\n"));
     }
-    process.exit(1);
-}
-for (const w of parsed.warnings) {
-    console.warn("DSL warning: " + w);
+    for (const warning of parsed.warnings) console.warn("DSL warning: " + warning);
+
+    const start = performance.now();
+    const result = optimizeGrid(parsed, { seed, lookahead });
+    for (const warning of result.warnings) console.warn("grid warning: " + warning);
+    if (result.error) throw new Error(result.error);
+
+    console.log(result.ascii);
+    console.log(`\nCoarse attempt used: ${result.attempt}, seed ${BigInt(result.seed)}, runtime ${(performance.now() - start).toFixed(0)} ms`);
+    if (result.unsatisfied.length) console.log("UNSATISFIED: " + result.unsatisfied.join("; "));
 }
 
-const t0 = performance.now();
-const gridOpts = {};
-if (seed !== undefined) gridOpts.seed = seed;
-if (lookahead !== undefined) gridOpts.lookahead = lookahead;
-const result = optimizeGrid(parsed, gridOpts);
-const ms = (performance.now() - t0).toFixed(0);
-
-if (result.error) {
-    console.error(result.error);
-    process.exit(1);
-}
-
-for (const w of result.warnings) {
-    console.warn("grid warning: " + w);
-}
-console.log(result.ascii);
-console.log(`\nCoarse attempt used: ${result.attempt}, runtime ${ms} ms`);
-if (result.unsatisfied.length) {
-    console.log("UNSATISFIED: " + result.unsatisfied.join("; "));
+try {
+    main(process.argv.slice(2));
+} catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
 }

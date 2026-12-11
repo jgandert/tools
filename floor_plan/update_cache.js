@@ -1,50 +1,42 @@
 #!/usr/bin/env bun
-// Updates the default-result-cache slot in index.html with a pre-computed
-// optimization result for the default DSL, so the page does not optimize on load.
-const fs = require("fs");
-const path = require("path");
-const { parseDSL } = require("./parser.js");
+// Recompute the canonical example and replace only its embedded JSON body.
+const fs = require("node:fs");
+const { randomUUID } = require("node:crypto");
+const { HTML_PATH, readDefaultExample } = require("./default_example_cli.js");
 const { stripComments, optimizeParsed } = require("./orchestrator.js");
 
-const HTML_PATH = path.join(__dirname, "index.html");
-
-async function main() {
-    const html = fs.readFileSync(HTML_PATH, "utf8");
-
-    const CACHE_PATTERN = /(<script\s+id="default-result-cache"[^>]*>)([\s\S]*?)(<\/script>)/;
-    if (!CACHE_PATTERN.test(html)) {
-        throw new Error("Cache slot <script id=\"default-result-cache\"> not found in index.html");
+function publishCache(source, updated) {
+    const temporary = HTML_PATH + "." + randomUUID() + ".tmp";
+    const fd = fs.openSync(temporary, "wx", 0o600);
+    try {
+        try {
+            fs.writeFileSync(fd, updated);
+            fs.fchmodSync(fd, fs.statSync(HTML_PATH).mode & 0o7777);
+        } finally {
+            fs.closeSync(fd);
+        }
+        if (!fs.readFileSync(HTML_PATH).equals(source)) {
+            throw new Error("index.html changed during optimization. Its current contents were preserved.");
+        }
+        fs.renameSync(temporary, HTML_PATH);
+    } catch (error) {
+        fs.rmSync(temporary, { force: true });
+        throw error;
     }
-
-    const dslMatch = html.match(/<textarea[^>]*id="rules-input"[^>]*>([\s\S]*?)<\/textarea>/);
-    if (!dslMatch) {
-        throw new Error("Could not find #rules-input textarea in index.html");
-    }
-
-    const defaultDsl = dslMatch[1].trim();
-    const stripped = stripComments(defaultDsl);
-
-    const parsed = parseDSL(defaultDsl);
-    const { config, modules, errors } = parsed;
-    if (errors.length > 0) {
-        throw new Error(`DSL parse errors:\n${errors.join("\n")}`);
-    }
-
-    console.log(`Optimizing ${modules.length} rooms...`);
-    const { signal } = new AbortController();
-    const result = await optimizeParsed(parsed, signal);
-    console.log(`Done. Cost: ${result.cost.toFixed(2)}`);
-
-    // Escape </script> to prevent premature tag closure inside the JSON blob
-    const json = JSON.stringify({ dsl: stripped, config, result })
-        .replace(/<\/script>/gi, "<\\/script>");
-
-    const updated = html.replace(CACHE_PATTERN, `$1${json}$3`);
-    fs.writeFileSync(HTML_PATH, updated);
-    console.log("index.html cache updated.");
 }
 
-main().catch(err => {
-    console.error(err.message);
-    process.exit(1);
+async function main() {
+    const { source, html, parsed, dsl, cacheBody } = readDefaultExample(true);
+    console.log(`Optimizing ${parsed.modules.length} rooms...`);
+    const result = await optimizeParsed(parsed);
+    const json = JSON.stringify({ dsl: stripComments(dsl), config: parsed.config, result })
+        .replaceAll("<", "\\u003c");
+    const updated = html.slice(0, cacheBody.start) + json + html.slice(cacheBody.end);
+    publishCache(source, updated);
+    console.log(`index.html cache updated. Cost: ${result.cost.toFixed(2)}`);
+}
+
+main().catch(error => {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
 });
