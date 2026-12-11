@@ -1,7 +1,11 @@
+// Title: Soundscape
+Motif.beatsPerBar = 4;
+Motif.swing(0);
+Motif.sampleSeed(0);
 Motif.setTempo(48);
 Motif.master({
     gain: 0.7,
-    limiter: true,
+    limiter: { ceiling: -1, release: 0.1 },
     eq: { low: 2.0, mid: -0.5, high: 1.0 },
 });
 

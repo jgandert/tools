@@ -1,6 +1,7 @@
 // Inspects pattern arrays of a loaded song: hocket/theme gap alignment, lengths, ranges.
 
 import { installMockAudioContext } from "./test/mock_webaudio.js";
+import { readFile } from "node:fs/promises";
 
 installMockAudioContext({ verbose: false });
 
@@ -34,7 +35,7 @@ globalThis.AudioWorkletNode = class {
 Motif.ctx = null;
 Motif.init();
 
-const source = await Bun.file(process.argv[2]).text();
+const source = await readFile(process.argv[2], "utf8");
 const origWarn = console.warn;
 console.warn = () => {
 };

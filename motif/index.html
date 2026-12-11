@@ -214,6 +214,10 @@
 </header>
 
 <main id="content">
+    <div id="score-load-error" hidden>
+        <p id="score-load-message" class="log-error" role="alert"></p>
+        <p><a href="">Retry</a> · <a href="index.html">Open saved playground</a></p>
+    </div>
     <div id="playback-hud" hidden>
         <div id="playback-stats">
             <span id="playback-time">Bar 1 | Time: 0:00</span>
@@ -249,6 +253,9 @@
 // -----------------------------------------------------------------------------
 // Global Setup
 // -----------------------------------------------------------------------------
+Motif.beatsPerBar = 4;
+Motif.swing(0);
+Motif.sampleSeed(0);
 Motif.setTempo(165); // Fast, but clean and breathable
 
 Motif.master({
@@ -586,6 +593,7 @@ Arrange([
 <script src="../one.js"></script>
 <script src="../md-renderer.js"></script>
 <script type="module">
+    import { MAX_RECORDING_SECONDS, prepareStereoRecorder } from "./src/StereoRecorder.js";
     import {
         Motif, Track, Bus, Parallel, Ramp, LFO, Arrange, Tie,
         noteToMidi, midiToNote, degreeToMidi, midiToHz,
@@ -635,6 +643,9 @@ Arrange([
     const COMPOSITION_TEMPLATE = `// Motif Composition
 //
 
+Motif.beatsPerBar = 4;
+Motif.swing(0);
+Motif.sampleSeed(0);
 Motif.setTempo(165);
 
 Motif.master({
@@ -705,14 +716,14 @@ Track("bell")
     }
 
     // --- Vendor Dependency Guard ---
-    // `../one.js` (prompt/confirm/alert, one.storage) is expected to be vendored.
-    // If it fails to load, `one` stays undefined and `one.storage` is unavailable.
+    // The supplied classic script declares its helpers with a top-level const.
     function checkVendorDependencies() {
         const missing = [];
-        if (!globalThis.one) missing.push("one.js");
-        if (typeof globalThis.one?.storage?.get !== "function" || typeof globalThis.one?.storage?.set !== "function") missing.push("one.storage");
+        const helpers = typeof one === "undefined" ? undefined : one;
+        if (!helpers) missing.push("one.js");
+        if (typeof helpers?.storage?.get !== "function" || typeof helpers?.storage?.set !== "function") missing.push("one.storage");
         for (const method of ["prompt", "confirm", "alert"]) {
-            if (typeof globalThis.one?.[method] !== "function") missing.push(`one.${method}`);
+            if (typeof helpers?.[method] !== "function") missing.push(`one.${method}`);
         }
         if (typeof globalThis.renderMarkdownFileToElement !== "function") missing.push("md-renderer.js");
         if (missing.length > 0) {
@@ -815,6 +826,9 @@ Track("bell")
     const synthsList = Array.from(Motif.synthRegistry.keys());
 
     const generatedShowcaseCode = `// Motif Instrument Showcase
+Motif.beatsPerBar = 4;
+Motif.swing(0);
+Motif.sampleSeed(0);
 // Generated dynamically from active engine registries.
 //
 // Audits all samples, then all synths.
@@ -871,6 +885,7 @@ async function runShowcase() {
 return runShowcase().then(() => "STOP_MOTIF");
 `;
 
+    const DEFAULT_COMPOSITION_NAME = "Showcase (builtin)";
     const EXAMPLES = [
         {
             name: "chiptune_1.motif.js",
@@ -900,7 +915,8 @@ return runShowcase().then(() => "STOP_MOTIF");
     ];
 
     let compositions = [];
-    let currentCompositionName = "Showcase (builtin)";
+    let currentCompositionName = DEFAULT_COMPOSITION_NAME;
+    const requestedScore = new URLSearchParams(location.search).get("score");
 
     const adjectives = ["Neon", "Retro", "Lunar", "Solar", "Aura", "Quantum", "Sonic", "Glitch", "Pulse", "Cyber", "Spectral", "Vapor"];
     const nouns = ["Drift", "Wave", "Beats", "Grid", "Forge", "Haze", "Nova", "Oasis", "Echo", "Flux", "Phase", "Sphere"];
@@ -971,6 +987,12 @@ return runShowcase().then(() => "STOP_MOTIF");
         const currentComposition = compositions.find(c => c.name === currentCompositionName);
         if (!currentComposition) return;
 
+        const url = new URL(location.href);
+        if (url.searchParams.get("score") !== currentCompositionName) {
+            url.searchParams.set("score", currentCompositionName);
+            history.replaceState(history.state, "", url);
+        }
+
         isDirty = false;
         if (!Motif.isPlaying && Motif.ctx) {
             Motif.stop();
@@ -993,33 +1015,27 @@ return runShowcase().then(() => "STOP_MOTIF");
         }
     }
 
-    // `getLoadTimeControls()` is called (not a top-level const) so it can
-    // reference `pastePresetBtn`/`importBtn`, which are declared further
-    // down in the script — by the time `loadPersistedState()` actually runs
-    // (invoked at the bottom of the script, after all controls exist), the
-    // lookup is safe.
-    //
-    // Disabled for the load window: any control whose handler can mutate
-    // `compositions`/`currentCompositionName`/`codeEditor.value` (add, paste,
-    // import all create/overwrite compositions synchronously, which the
-    // later `compositions = [...]` assignment in `loadPersistedStateBody`
-    // would clobber). `editPresetBtn`/`deletePresetBtn` are excluded: their
-    // disabled state is derived from `currentComposition.isBuiltin` inside
-    // `updateUI()`, and blanket re-enabling them here would incorrectly
-    // enable them for a builtin composition. `downloadPresetBtn`/`exportBtn`
-    // are read-only and left out of the mutation guard, but the former is
-    // still parked here since it's meaningless before compositions load.
+    // `getLoadTimeControls()` runs after all controls exist. updateUI() owns
+    // Edit and Delete. Transport shortcuts and recorder helpers check their buttons.
     function getLoadTimeControls() {
-        return [codeEditor, presetSelect, addPresetBtn, downloadPresetBtn, pastePresetBtn, importBtn];
+        return [codeEditor, presetSelect, addPresetBtn, downloadPresetBtn, pastePresetBtn, importBtn, exportBtn,
+            playPauseBtn, restartBtn, downloadBtn];
     }
 
     async function loadPersistedState() {
         const controls = getLoadTimeControls();
         controls.forEach(el => el.disabled = true);
+        if (requestedScore !== null) {
+            codeEditor.value = "";
+            presetSelect.innerHTML = "";
+        }
         try {
             await loadPersistedStateBody();
-        } finally {
             controls.forEach(el => el.disabled = false);
+        } catch (error) {
+            const subject = requestedScore ? `score "${requestedScore}"` : "the playground";
+            document.getElementById("score-load-message").textContent = `Could not open ${subject}. ${error.message}`;
+            document.getElementById("score-load-error").hidden = false;
         }
     }
 
@@ -1044,6 +1060,11 @@ return runShowcase().then(() => "STOP_MOTIF");
             }),
         );
 
+        compositions = [
+            { name: DEFAULT_COMPOSITION_NAME, code: defaultCode, datetime: "1970-01-01T00:00:00.100Z", isBuiltin: true },
+            ...fetchedExamples,
+            { name: DYNAMIC_SHOWCASE_COMPOSITION_NAME, code: generatedShowcaseCode, datetime: "1970-01-01T00:00:00.010Z", isBuiltin: true },
+        ];
         try {
             const settings = await one.storage.get("motif_live_settings");
             if (settings && settings.color !== undefined) {
@@ -1056,57 +1077,61 @@ return runShowcase().then(() => "STOP_MOTIF");
                 customCompositions = await one.storage.get("motif_custom_tracks") || [];
             }
 
-            compositions = [
-                {
-                    name: "Showcase (builtin)",
-                    code: defaultCode,
-                    datetime: "1970-01-01T00:00:00.100Z",
-                    isBuiltin: true,
-                },
-                ...fetchedExamples,
-                {
-                    name: DYNAMIC_SHOWCASE_COMPOSITION_NAME,
-                    code: generatedShowcaseCode,
-                    datetime: "1970-01-01T00:00:00.010Z",
-                    isBuiltin: true,
-                },
-                ...customCompositions.map(c => ({ ...c, isBuiltin: false })),
-            ];
+            // Reserve built-in names even when a score fails to fetch, so a
+            // partially saved migration chooses the same names on the next visit.
+            const builtinNames = new Set([DEFAULT_COMPOSITION_NAME, DYNAMIC_SHOWCASE_COMPOSITION_NAME,
+                ...EXAMPLES.map(example => example.name)]);
+            const usedNames = new Set([...builtinNames, ...customCompositions.map(composition => composition.name)]);
+            const renamedCompositions = new Map();
+            customCompositions = customCompositions.map(composition => {
+                if (!builtinNames.has(composition.name)) return composition;
+                let name = `${composition.name} (custom)`;
+                let suffix = 2;
+                while (usedNames.has(name)) {
+                    name = `${composition.name} (custom ${suffix++})`;
+                }
+                usedNames.add(name);
+                renamedCompositions.set(composition.name, name);
+                return { ...composition, name };
+            });
+
+            for (const composition of customCompositions) {
+                compositions.push({ ...composition, isBuiltin: false });
+            }
 
             let savedCurrentComposition = await one.storage.get("motif_current_composition");
             if (!savedCurrentComposition) {
-                savedCurrentComposition = await one.storage.get("motif_current_track") || "Showcase (builtin)";
+                savedCurrentComposition = await one.storage.get("motif_current_track");
             }
+            const migratedSelection = renamedCompositions.get(savedCurrentComposition);
+            savedCurrentComposition = migratedSelection ?? savedCurrentComposition;
 
             if (compositions.some(c => c.name === savedCurrentComposition)) {
                 currentCompositionName = savedCurrentComposition;
-            } else {
-                currentCompositionName = "Showcase (builtin)";
             }
 
-            updatePresetSelect();
-            updateUI();
+            if (renamedCompositions.size) {
+                try {
+                    // Save the new selection first. If only this write succeeds,
+                    // the next load recreates that name from the original scores.
+                    if (migratedSelection) await one.storage.set("motif_current_composition", migratedSelection);
+                    await one.storage.set("motif_custom_compositions", customCompositions);
+                } catch (e) {
+                    console.warn("Failed to save migrated compositions to Storage:", e);
+                }
+            }
         } catch (e) {
             console.warn("Failed to load persisted state from Storage:", e);
-            compositions = [
-                {
-                    name: "Showcase (builtin)",
-                    code: defaultCode,
-                    datetime: "1970-01-01T00:00:00.100Z",
-                    isBuiltin: true,
-                },
-                ...fetchedExamples,
-                {
-                    name: DYNAMIC_SHOWCASE_COMPOSITION_NAME,
-                    code: generatedShowcaseCode,
-                    datetime: "1970-01-01T00:00:00.010Z",
-                    isBuiltin: true,
-                },
-            ];
-            currentCompositionName = "Showcase (builtin)";
-            updatePresetSelect();
-            updateUI();
         }
+
+        if (requestedScore !== null) {
+            if (!compositions.some(c => c.name === requestedScore)) {
+                throw new Error("This composition is unavailable. Check the name or open it in the browser where you saved it.");
+            }
+            currentCompositionName = requestedScore;
+        }
+        updatePresetSelect();
+        updateUI();
     }
 
     async function handlePresetSwitch() {
@@ -1140,11 +1165,13 @@ return runShowcase().then(() => "STOP_MOTIF");
     }
 
     presetSelect.addEventListener("change", async (e) => {
-        const val = e.target.value;
-        currentCompositionName = val;
-
-        await saveCompositionsToStorage();
+        currentCompositionName = e.target.value;
         updateUI();
+        try {
+            await one.storage.set("motif_current_composition", currentCompositionName);
+        } catch (error) {
+            console.warn("Failed to save the selected composition:", error);
+        }
         await handlePresetSwitch();
     });
 
@@ -1155,7 +1182,12 @@ return runShowcase().then(() => "STOP_MOTIF");
         const trimmed = name.trim();
         if (!trimmed) return;
 
-        if (compositions.some(c => c.name === trimmed)) {
+        const existing = compositions.find(c => c.name === trimmed);
+        if (existing?.isBuiltin) {
+            one.alert("Choose a different name. This name belongs to a built-in composition.");
+            return;
+        }
+        if (existing) {
             if (!await one.confirm(`Composition "${trimmed}" already exists. Overwrite?`)) {
                 return;
             }
@@ -1353,6 +1385,28 @@ return runShowcase().then(() => "STOP_MOTIF");
     }));
 
     // --- Motif Live Compiler ---
+    let hasCompiledScore = false;
+
+    function clearPreviousMasterAutomation() {
+        const { masterGain, masterOutput, masterCompressor, masterLimiter } = Motif;
+        const params = [
+            masterGain.gain, masterOutput.gain, masterCompressor.threshold, masterCompressor.knee,
+            masterCompressor.ratio, masterCompressor.attack, masterCompressor.release,
+        ];
+        for (const filter of [Motif.masterLowFilter, Motif.masterMidFilter, Motif.masterHighFilter]) {
+            params.push(filter.frequency, filter.detune, filter.Q, filter.gain);
+        }
+        if (masterLimiter) params.push(...masterLimiter.parameters.values());
+
+        const now = Motif.ctx.currentTime;
+        for (const param of params) {
+            // A ramp, target, or curve can start before the handoff and continue past it.
+            const level = param.value;
+            param.cancelScheduledValues(0);
+            param.setValueAtTime(level, now);
+        }
+    }
+
     function runUserCode(isHotReload = false) {
         clearTimeout(debounceTimeout);
         debounceTimeout = null;
@@ -1361,6 +1415,10 @@ return runShowcase().then(() => "STOP_MOTIF");
             if (!isHotReload) {
                 Track.clearRegistry();
                 Bus.clearRegistry();
+                if (hasCompiledScore) clearPreviousMasterAutomation();
+                Motif._arrangementSections = null;
+                Motif._arrangementEndBeat = undefined;
+                Motif._arrangementOptions = null;
             }
 
             const declaredTrackIds = new Set();
@@ -1371,7 +1429,8 @@ return runShowcase().then(() => "STOP_MOTIF");
                 const previous = trackRegistry.get(id);
                 const track = Track(id);
                 if (isHotReload) {
-                    track._playbackStartTime = previous?._playbackStartTime ?? Motif._debugPlaybackStart;
+                    track._playbackStartTime = previous?._playbackStartTime
+                        ?? (Motif._openingPending ? null : Motif._debugPlaybackStart);
                 }
                 return track;
             };
@@ -1394,6 +1453,7 @@ return runShowcase().then(() => "STOP_MOTIF");
                 `"use strict";\n${code}`,
             );
 
+            hasCompiledScore = true;
             const resultPromise = compileFn(
                 Motif, wrappedTrack, wrappedBus, Parallel, Ramp, LFO, Arrange, Tie,
                 noteToMidi, midiToNote, degreeToMidi, midiToHz,
@@ -1561,14 +1621,17 @@ return runShowcase().then(() => "STOP_MOTIF");
     let hudAnimationId = null;
 
     function formatTime(secs) {
-        const m = Math.floor(secs / 60);
-        const s = Math.floor(secs % 60);
+        // Musical clock subtraction can put an exact boundary just below its
+        // integer second. Absorb that floating-point error before formatting.
+        const wholeSeconds = Math.floor(secs + 1e-9);
+        const m = Math.floor(wholeSeconds / 60);
+        const s = wholeSeconds % 60;
         return `${m}:${s.toString().padStart(2, "0")}`;
     }
 
     function updateHud() {
         if (Motif.ctx && Motif._debugPlaybackStart !== null) {
-            const elapsed = Motif.ctx.currentTime - Motif._debugPlaybackStart;
+            const elapsed = Math.max(0, Motif.ctx.currentTime - Motif._debugPlaybackStart);
             const originBeat = Motif._beatAtTime(Motif._debugPlaybackStart);
             const totalBeats = Math.max(0, Motif._beatAtTime(Motif.ctx.currentTime) - originBeat);
             const beatsPerBar = Motif.beatsPerBar;
@@ -1688,6 +1751,7 @@ return runShowcase().then(() => "STOP_MOTIF");
     }
 
     async function togglePlayback() {
+        if (playPauseBtn.disabled) return;
         try {
             Motif.init();
             await Motif.ctx.resume();
@@ -1729,6 +1793,7 @@ return runShowcase().then(() => "STOP_MOTIF");
     }
 
     async function restartPlayback() {
+        if (restartBtn.disabled) return;
         try {
             clearTimeout(debounceTimeout);
             debounceTimeout = null;
@@ -1761,186 +1826,99 @@ return runShowcase().then(() => "STOP_MOTIF");
     playPauseBtn.addEventListener("click", togglePlayback);
     restartBtn.addEventListener("click", restartPlayback);
 
-    // --- Lossless Stereo WAV Recording Engine ---
-    const MAX_RECORDING_SECONDS = 600; // ~10 min safety cap (~210 MB stereo) to bound recordBuffer growth
-    let recording = false;
-    let recordingCapWarned = false;
-    let recordBuffer = {
-        sampleRate: 44100,
-        channels: [[], []],
-        length: 0,
-    };
-    let recorderNode = null;
+    // --- Stereo WAV recording ---
+    let currentRecorder = null;
 
-    function startRecording() {
-        if (!Motif.ctx) Motif.init();
+    function downloadRecording({ blob, frames, reason }) {
+        if (reason === "cancelled") return;
+        if (reason === "cap") logToConsole(`Recording reached the ${MAX_RECORDING_SECONDS}s limit.`, "warn");
+        if (!blob) {
+            logToConsole("No audio was recorded.", "warn");
+            return;
+        }
+        const url = URL.createObjectURL(blob);
+        try {
+            const link = document.createElement("a");
+            link.href = url;
+            link.download = `motif-live-${Date.now()}.wav`;
+            link.click();
+            logToConsole(`Prepared ${frames} stereo frames as a 24-bit WAV for download.`, "success");
+        } finally {
+            // Give the browser time to consume the download before releasing the Blob.
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+        }
+    }
 
-        recordBuffer.sampleRate = Motif.ctx.sampleRate;
-        recordBuffer.channels = [[], []];
-        recordBuffer.length = 0;
-        recordingCapWarned = false;
+    async function startStereoRecording(startPlayback = false) {
+        if (downloadBtn.disabled || currentRecorder) return;
+        let recorder;
+        try {
+            Motif.init();
+            const ctx = Motif.ctx;
+            const shouldStartPlayback = startPlayback && !Motif.isPlaying;
+            const startGeneration = Motif._startGeneration;
+            recorder = prepareStereoRecorder(Motif.masterOutput, {
+                onProgress(frames) {
+                    const elapsed = formatTime(frames / ctx.sampleRate);
+                    const megabytes = (frames * 6 / 1e6).toFixed(1);
+                    downloadBtn.setAttribute("data-tooltip", `Stop & Download WAV (${elapsed}, ${megabytes} MB)`);
+                },
+            });
+            currentRecorder = recorder;
+            downloadBtn.disabled = true;
+            downloadBtn.setAttribute("data-tooltip", "Preparing WAV recorder");
+            // Manual stop, natural completion and the duration limit share one download.
+            recorder.finished.then(downloadRecording).catch(error => {
+                logToConsole(`Recording error: ${error.message}`, "error");
+            }).finally(() => {
+                currentRecorder = null;
+                downloadBtn.disabled = false;
+                downloadBtn.textContent = "download";
+                downloadBtn.classList.remove("recording");
+                downloadBtn.setAttribute("data-tooltip", "Record & Download WAV");
+            });
 
-        // Create stereo recorder script processor
-        recorderNode = Motif.ctx.createScriptProcessor(4096, 2, 2);
-        recorderNode.onaudioprocess = (e) => {
-            if (!recording) return;
-
-            const elapsedSec = recordBuffer.length / recordBuffer.sampleRate;
-            if (elapsedSec >= MAX_RECORDING_SECONDS) {
-                if (!recordingCapWarned) {
-                    recordingCapWarned = true;
-                    logToConsole(`Recording reached the ${MAX_RECORDING_SECONDS}s safety cap; stopping and downloading automatically.`, "warn");
-                    setTimeout(() => {
-                        if (recording) stopRecordingAndDownload();
-                    }, 0);
+            const [ready] = await Promise.all([recorder.ready, startPlayback ? ctx.resume() : null]);
+            if (!ready || currentRecorder !== recorder) return;
+            // A later Pause, Stop or launch supersedes this click's autoplay.
+            // An existing performance may still be armed while it is paused.
+            if (shouldStartPlayback && !Motif.isPlaying && startGeneration === Motif._startGeneration) {
+                if (!runUserCode()) {
+                    recorder.stop();
+                    return;
                 }
-                return;
+                await Motif.start();
+                if (!Motif.isPlaying) {
+                    recorder.stop();
+                    return;
+                }
+                playPauseBtn.textContent = "pause";
+                playPauseBtn.setAttribute("data-tooltip", "Pause");
+                startHudLoop();
             }
-
-            const left = e.inputBuffer.getChannelData(0);
-            const right = e.inputBuffer.getChannelData(1);
-
-            // Push deep copies of float samples
-            recordBuffer.channels[0].push(new Float32Array(left));
-            recordBuffer.channels[1].push(new Float32Array(right));
-            recordBuffer.length += left.length;
-
-            downloadBtn.setAttribute("data-tooltip",
-                `Stop & Download WAV (${formatTime(elapsedSec)}, ~${(recordBuffer.length * 2 * 4 / 1e6).toFixed(1)} MB)`);
-        };
-
-        // Connect Motif's master output into recorder and then pass to destination
-        Motif.masterGain.connect(recorderNode);
-        recorderNode.connect(Motif.ctx.destination);
-
-        recording = true;
-        downloadBtn.textContent = "stop";
-        downloadBtn.classList.add("recording");
-        downloadBtn.setAttribute("data-tooltip", "Stop & Download WAV");
-        logToConsole("Recording started. Adjust code or let it play to record output.", "success");
+            if (currentRecorder !== recorder || !recorder.start()) return;
+            downloadBtn.disabled = false;
+            downloadBtn.textContent = "stop";
+            downloadBtn.classList.add("recording");
+            downloadBtn.setAttribute("data-tooltip", "Stop & Download WAV");
+            logToConsole("Recording the stereo master output.", "success");
+        } catch (error) {
+            recorder?.stop();
+            logToConsole(`Recording error: ${error.message}`, "error");
+        }
     }
 
     function stopRecordingAndDownload() {
-        recording = false;
-
-        if (recorderNode) {
-            try {
-                Motif.masterGain.disconnect(recorderNode);
-            } catch (e) {
-                // already disconnected
-            }
-            recorderNode.onaudioprocess = null;
-            recorderNode.disconnect();
-            recorderNode = null;
-        }
-
-        downloadBtn.textContent = "download";
-        downloadBtn.classList.remove("recording");
-        downloadBtn.setAttribute("data-tooltip", "Record & Download WAV");
-
-        if (recordBuffer.length === 0) {
-            logToConsole("No audio was recorded.", "error");
-            return;
-        }
-
-        logToConsole(`Compiling WAV with ${recordBuffer.length} samples...`);
-
-        // Flatten chunked buffers
-        const flatChannels = [
-            new Float32Array(recordBuffer.length),
-            new Float32Array(recordBuffer.length),
-        ];
-
-        let offset = 0;
-        for (let i = 0; i < recordBuffer.channels[0].length; i++) {
-            const leftChunk = recordBuffer.channels[0][i];
-            const rightChunk = recordBuffer.channels[1][i];
-            flatChannels[0].set(leftChunk, offset);
-            flatChannels[1].set(rightChunk, offset);
-            offset += leftChunk.length;
-        }
-
-        const wavBlob = bufferToWav({
-            sampleRate: recordBuffer.sampleRate,
-            channels: flatChannels,
-            length: recordBuffer.length,
-        }, 2);
-
-        const url = URL.createObjectURL(wavBlob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = `motif-live-${Date.now()}.wav`;
-        a.click();
-        URL.revokeObjectURL(url);
-
-        logToConsole("WAV recording saved and downloaded successfully.", "success");
+        if (!currentRecorder) return;
+        downloadBtn.disabled = true;
+        downloadBtn.setAttribute("data-tooltip", "Finishing WAV recording");
+        return currentRecorder.stop();
     }
 
-    // WAV Encoding standard helper
-    function bufferToWav(buffer, numChannels = 2) {
-        const sampleRate = buffer.sampleRate;
-        const length = buffer.length * numChannels * 2 + 44;
-        const bufferArr = new ArrayBuffer(length);
-        const view = new DataView(bufferArr);
-
-        function writeString(v, off, str) {
-            for (let i = 0; i < str.length; i++) {
-                v.setUint8(off + i, str.charCodeAt(i));
-            }
-        }
-
-        writeString(view, 0, "RIFF");
-        view.setUint32(4, length - 8, true);
-        writeString(view, 8, "WAVE");
-        writeString(view, 12, "fmt ");
-        view.setUint32(16, 16, true);
-        view.setUint16(20, 1, true); // PCM Format
-        view.setUint16(22, numChannels, true);
-        view.setUint32(24, sampleRate, true);
-        view.setUint32(28, sampleRate * numChannels * 2, true);
-        view.setUint16(32, numChannels * 2, true);
-        view.setUint16(34, 16, true); // 16-bit
-        writeString(view, 36, "data");
-        view.setUint32(40, length - 44, true);
-
-        let offset = 44;
-        for (let i = 0; i < buffer.length; i++) {
-            for (let ch = 0; ch < numChannels; ch++) {
-                let sample = buffer.channels[ch][i];
-                sample = Math.max(-1, Math.min(1, sample)); // Clamp
-                const val = sample < 0 ? sample * 0x8000 : sample * 0x7FFF;
-                view.setInt16(offset, val, true);
-                offset += 2;
-            }
-        }
-
-        return new Blob([view], { type: "audio/wav" });
-    }
-
-    async function handleDownloadClick() {
-        try {
-            Motif.init();
-            await Motif.ctx.resume();
-
-            if (recording) {
-                stopRecordingAndDownload();
-            } else {
-                // Automatically play if not currently playing
-                if (!Motif.isPlaying) {
-                    if (runUserCode()) {
-                        await Motif.start();
-                        playPauseBtn.textContent = "pause";
-                        playPauseBtn.setAttribute("data-tooltip", "Pause");
-                        startHudLoop();
-                    } else {
-                        return; // Don't record if code compilation failed
-                    }
-                }
-                startRecording();
-            }
-        } catch (err) {
-            logToConsole(`Recording error: ${err.message}`, "error");
-        }
+    function handleDownloadClick() {
+        if (downloadBtn.disabled) return;
+        if (currentRecorder) stopRecordingAndDownload();
+        else startStereoRecording(true);
     }
 
     Motif.onPlaybackFinished = (info) => {
@@ -1954,12 +1932,10 @@ return runShowcase().then(() => "STOP_MOTIF");
             stopHudLoop();
             updateHud();
         }
-        if (recording) {
-            stopRecordingAndDownload();
-        }
+        stopRecordingAndDownload();
     };
 
-    globalThis.startRecording = startRecording;
+    globalThis.startRecording = () => startStereoRecording();
     globalThis.stopRecording = stopRecordingAndDownload;
     globalThis.stopRecordingAndDownload = stopRecordingAndDownload;
 

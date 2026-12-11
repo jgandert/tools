@@ -1,5 +1,5 @@
 // Headless validator for Motif song files.
-// Usage: bun run_song.js [song.js ... | directory] (defaults to game/)
+// Usage: node run_song.js [song.js ... | directory] (defaults to game/)
 //
 // Executes the song against the mock Web Audio context, then drives each
 // registered track's scheduler across the full arrangement span and reports
@@ -8,6 +8,8 @@
 import { installMockAudioContext } from "./test/mock_webaudio.js";
 
 import { readdirSync, statSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -33,10 +35,14 @@ if (args[0] !== "--worker") {
     }
     for (const song of songs) {
         // A fresh process isolates registries, globals, audio state, and song mutations.
-        const child = Bun.spawnSync([process.execPath, fileURLToPath(import.meta.url), "--worker", song], {
-            stdout: "inherit", stderr: "inherit", timeout: 120000,
+        const child = spawnSync(process.execPath, [fileURLToPath(import.meta.url), "--worker", song], {
+            stdio: ["ignore", "inherit", "inherit"], timeout: 120000,
         });
-        if (child.exitCode !== 0 || child.signalCode) failed++;
+        if (child.status !== 0 || child.signal || child.error) {
+            failed++;
+            if (child.error) console.error(`Song worker failed for ${song}: ${child.error.message}`);
+            else if (child.signal) console.error(`Song worker for ${song} ended on signal ${child.signal}.`);
+        }
     }
     if (!songs.size) {
         console.error("INPUT ERROR: no JavaScript songs found");
@@ -125,7 +131,7 @@ const origError = console.error;
 console.warn = (...a) => warnings.push(a.map(String).join(" "));
 console.error = (...a) => errors.push(a.map(String).join(" "));
 
-const source = await Bun.file(songPath).text();
+const source = await readFile(songPath, "utf8");
 const registryIssues = [];
 const trackIdCounts = new Map();
 const creationOrder = new WeakMap();

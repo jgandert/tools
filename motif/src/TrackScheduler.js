@@ -371,6 +371,7 @@ export const TrackScheduler = {
      * @private
      */
     _resetScheduling() {
+        this._resetDucking();
         this._scheduledUntil = null;
         this._currentCycle = null;
         this._currentCycleStartTime = null;
@@ -802,24 +803,25 @@ export const TrackScheduler = {
     /**
      * Looks ahead and schedules parsed note/frequency events up to the time horizon.
      * @param {number} horizon - Absolute context horizon time in seconds.
+     * @param {number} windowStartTime - Shared lower bound for this scheduling pass.
      * @private
      */
-    _schedule(horizon) {
+    _schedule(horizon, windowStartTime = Motif.ctx.currentTime) {
         this._cleanupActiveVoices();
         if (this._gainSignalStopTime != null && this._gainSignalStopTime <= Motif.ctx.currentTime) {
             this._clearGainSignal();
         }
         if (this._scheduledUntil === null || this._scheduledUntil === undefined) {
-            const origin = this._playbackStartTime ?? this._splitParent?._playbackStartTime ?? Motif.ctx.currentTime;
+            const origin = this._playbackStartTime ?? this._splitParent?._playbackStartTime ?? windowStartTime;
             this._currentCycle = 0;
             this._currentCycleStartTime = origin;
             this._currentCycleStartBeat = Motif._beatAtTime(origin);
             this._playbackStartTime = origin;
-            this._scheduledUntil = Motif.ctx.currentTime;
+            this._scheduledUntil = windowStartTime;
         }
 
         // A late tick skips missed onsets without moving the musical timeline.
-        this._scheduledUntil = Math.max(this._scheduledUntil, Motif.ctx.currentTime);
+        this._scheduledUntil = Math.max(this._scheduledUntil, windowStartTime);
 
         if (this._scheduledRamps && this._scheduledRamps.length > 0) {
             const refTime = this._playbackStartTime !== null && this._playbackStartTime !== undefined ? this._playbackStartTime : Motif.ctx.currentTime;
@@ -970,7 +972,8 @@ export const TrackScheduler = {
                 : Motif._timeAtBeat(Motif._beatAtTime(cycleStart) + fraction * cycle.patternBeats);
             const nextCycleStart = cycle.loopBeats === null ? cycleStart + cycle.loopSeconds
                 : Motif._timeAtBeat(cycle.startBeat + cycle.loopBeats);
-            const swingFraction = event => Math.floor(event.startTime * cycle.steps + 1e-9) % 2 === 1
+            const stepAt = event => Math.floor(event.startTime * cycle.steps + 1e-9);
+            const swingFraction = event => stepAt(event) % 2 === 1
                 ? event.startTime + swing * (2 / 3) / cycle.steps : event.startTime;
             const tieStarts = new Map();
             for (const event of cycle.events) {
@@ -1012,7 +1015,7 @@ export const TrackScheduler = {
                     tieReleaseTime = Math.max(tieReleaseTime, tieStarts.get(id) ?? eventEnd);
                 }
                 submissions.push({
-                    event: { ...event, tieCycle: cycleIndex, tieReleaseTime },
+                    event: { ...event, velocityStep: cycleIndex * cycle.steps + stepAt(event), tieCycle: cycleIndex, tieReleaseTime },
                     start: eventStart, duration: Math.max(0, eventEnd - eventStart),
                 });
             }

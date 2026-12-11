@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import {
     PatternParser,
     Parallel,
@@ -7925,8 +7927,7 @@ console.log("\n=== Arrangement Start Parameter: Skip Previous Sections ===");
     }
 
     // 4. Test Synth NaN/Infinity worklet validation
-    const fs = require("fs");
-    const managerSrc = fs.readFileSync(__dirname + "/src/TrackVoiceManager.js", "utf8");
+    const managerSrc = readFileSync(new URL("./src/TrackVoiceManager.js", import.meta.url), "utf8");
     const procSrcMatch = managerSrc.match(/const MOTIF_SYNTH_PROCESSOR_SRC = `([\s\S]*?)`;/);
     assert(procSrcMatch !== null, "Should find MOTIF_SYNTH_PROCESSOR_SRC in TrackVoiceManager.js");
     if (procSrcMatch) {
@@ -10432,10 +10433,10 @@ console.log("\n=== Motif.sampleSeed(): reseeding invalidates already-rendered Tr
     const durationFixture = new URL("./test/fixtures/duration-helpers.js", import.meta.url).pathname;
     const runner = new URL("./run_song.js", import.meta.url).pathname;
     const patternChecker = new URL("./check_patterns.js", import.meta.url).pathname;
-    const runLint = (...paths) => Bun.spawnSync([process.execPath, runner, ...paths], { timeout: 120000 });
+    const runLint = (...paths) => spawnSync(process.execPath, [runner, ...paths], { timeout: 120000 });
     const good = runLint(`${fixtureRoot}good`);
     const goodOutput = good.stdout.toString();
-    assert(good.exitCode === 0, `valid DSL, builtins, helpers, instance reuse and isolated songs pass lint: ${goodOutput}`);
+    assert(good.status === 0, `valid DSL, builtins, helpers, instance reuse and isolated songs pass lint: ${goodOutput}`);
     assert(goodOutput.includes("without explicit stepLength") && goodOutput.includes("confirm transposition is intentional"), "intent-dependent pattern lengths and sample transposition produce warnings");
     const cases = {
         "unknown-method": "invented",
@@ -10455,16 +10456,16 @@ console.log("\n=== Motif.sampleSeed(): reseeding invalidates already-rendered Tr
     for (const [name, diagnostic] of Object.entries(cases)) {
         const result = runLint(`${fixtureRoot}broken/${name}.js`);
         const output = result.stdout.toString();
-        assert(result.exitCode === 1 && output.includes(diagnostic) && !output.includes("OK:"), `broken ${name} fixture fails with ${diagnostic}, without OK`);
+        assert(result.status === 1 && output.includes(diagnostic) && !output.includes("OK:"), `broken ${name} fixture fails with ${diagnostic}, without OK`);
         if (name === "scale") assert(output.includes("invalid scale name"), "invalid scale names do not silently fall back");
         if (name === "rests") assert(output.includes("0 non-rest note attempts"), "rest steps do not count as note attempts");
     }
     const batch = runLint(`${fixtureRoot}broken/rests.js`, `${fixtureRoot}good/dsl.js`);
-    assert(batch.exitCode === 1 && batch.stdout.toString().includes("2 songs executed; 1 failed"), "batch continues after failure and returns aggregate failure");
+    assert(batch.status === 1 && batch.stdout.toString().includes("2 songs executed; 1 failed"), "batch continues after failure and returns aggregate failure");
     const durationLint = runLint(durationFixture);
-    assert(durationLint.exitCode === 0, `run_song exposes duration helpers to songs: ${durationLint.stdout.toString()}`);
-    const durationPatternCheck = Bun.spawnSync([process.execPath, patternChecker, durationFixture], { timeout: 120000 });
-    assert(durationPatternCheck.exitCode === 0, `check_patterns exposes duration helpers to songs: ${durationPatternCheck.stderr.toString()}`);
+    assert(durationLint.status === 0, `run_song exposes duration helpers to songs: ${durationLint.stdout.toString()}`);
+    const durationPatternCheck = spawnSync(process.execPath, [patternChecker, durationFixture], { timeout: 120000 });
+    assert(durationPatternCheck.status === 0, `check_patterns exposes duration helpers to songs: ${durationPatternCheck.stderr.toString()}`);
     console.log(`Song lint fixture coverage: 4 valid songs and ${Object.keys(cases).length} broken cases; batch failure and isolation checked.`);
 }
 

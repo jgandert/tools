@@ -1,8 +1,12 @@
+// Title: Chiptune 2
+Motif.beatsPerBar = 4;
+Motif.swing(0);
+Motif.sampleSeed(0);
 Motif.setTempo(152);
 
 Motif.master({
     gain: 0.8,
-    limiter: true,
+    limiter: { ceiling: -1, release: 0.1 },
     eq: { low: 2.5, mid: -0.5, high: 1.0 },
 });
 
@@ -141,7 +145,7 @@ const pad_bridge = Track("pad_b")
     .sidechain(ghost_kick, { attack: 0.05, release: 0.3 });
 
 const bassBridgePat = ["Bb1", null, null, null, "A1", null, null, null, "D1", null, null, null, "D1", null, "Eb1", null];
-const bass_bridge = Track("bass_b").synth("triangle").note(bassBridgePat).stepLength("1/2").volume(-6);
+const bass_bridge = Track("bass_bridge").synth("triangle").note(bassBridgePat).stepLength("1/2").volume(-6);
 
 const leadBridgePat = [
     "F5", Tie, Tie, Tie, "D5", Tie, Tie, Tie, "C5", Tie, "Bb4", Tie, "C5", Tie, "D5", Tie,

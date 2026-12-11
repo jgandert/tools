@@ -31,17 +31,29 @@ class MotifSynthProcessor extends AudioWorkletProcessor {
         this._synthFn = null;
         this._phase = 0;
         this._time = 0;
-        this._state = {};
         this._channelStates = [];
-        this._transform = false;
+        this._perChannel = false;
+        this._firstChannel = 0;
+        this._velocity = 1;
         this._startTime = null;
         this._endTime = null;
         this._done = false;
 
         this.port.onmessage = ({ data }) => {
             if (data.type === 'REGISTER_SYNTH') {
-                this._synthFn = (new Function('return ' + data.code))();
-                this._transform = !!data.transform;
+                try {
+                    this._synthFn = (new Function('return ' + data.code))();
+                    if (typeof this._synthFn !== 'function') throw new TypeError('Expected a callback function.');
+                } catch (error) {
+                    // Message-handler errors do not raise a processorerror on the node.
+                    this._done = true;
+                    this.port.postMessage({ type: 'SYNTH_ERROR', message: '[Motif Worklet] Cannot compile callback: ' + (error?.message || String(error)) });
+                    this.port.postMessage({ type: 'VOICE_ENDED' });
+                    return;
+                }
+                this._perChannel = !!data.transform || data.stereo === true;
+                this._firstChannel = data.firstChannel ?? 0;
+                this._velocity = data.velocity ?? 1;
             } else if (data.type === 'START') {
                 this._startTime = data.startTime;
             } else if (data.type === 'STOP_AT') {
@@ -52,6 +64,9 @@ class MotifSynthProcessor extends AudioWorkletProcessor {
                 }
             } else if (data.type === 'STOP') {
                 this._done = true;
+            } else if (data.type === 'SYNC') {
+                // An offline renderer can wait for all preceding commands on this port.
+                this.port.postMessage({ type: 'SYNCED' });
             }
         };
     }
@@ -66,17 +81,22 @@ class MotifSynthProcessor extends AudioWorkletProcessor {
         const ch = output[0];
         const freqArr = parameters.frequency;
         const isARate = freqArr.length > 1;
+        const channels = this._perChannel ? output.length : 1;
+        const channelInputs = inputs[0];
+        while (this._channelStates.length < channels) this._channelStates.push({});
 
+        // Adding two rounded seconds values can put an exact onset one sample late.
+        const blockFrame = typeof currentFrame === 'number' ? currentFrame : Math.round(currentTime * sampleRate);
         for (let i = 0; i < ch.length; i++) {
-            const t = currentTime + i / sampleRate;
+            const t = (blockFrame + i) / sampleRate;
 
             if (t < this._startTime) {
-                ch[i] = 0;
+                for (let c = 0; c < channels; c++) output[c][i] = 0;
                 continue;
             }
 
             if (this._endTime !== null && t >= this._endTime) {
-                ch[i] = 0;
+                for (let c = 0; c < channels; c++) output[c][i] = 0;
                 if (!this._done) {
                     this._done = true;
                     this.port.postMessage({ type: 'VOICE_ENDED' });
@@ -85,11 +105,12 @@ class MotifSynthProcessor extends AudioWorkletProcessor {
             }
 
             const freq = isARate ? freqArr[i] : freqArr[0];
-            const channels = this._transform ? output.length : 1;
             for (let c = 0; c < channels; c++) {
-                const input = inputs[0]?.[c] || inputs[0]?.[0];
-                const state = this._transform ? (this._channelStates[c] ||= {}) : this._state;
-                const val = this._synthFn({ t: this._time, p: this._phase, i: input?.[i] || 0, freq, state, sampleRate, channel: c });
+                const input = channelInputs?.[c] || channelInputs?.[0];
+                const val = this._synthFn({
+                    t: this._time, p: this._phase, i: input?.[i] || 0, freq, sampleRate,
+                    state: this._channelStates[c], channel: this._firstChannel + c, velocity: this._velocity,
+                });
                 if (typeof val !== 'number' || !Number.isFinite(val)) {
                     this._done = true;
                     this.port.postMessage({ type: 'SYNTH_ERROR', message: '[Motif Worklet] Callback must return a finite sample number; received ' + val });
@@ -102,7 +123,7 @@ class MotifSynthProcessor extends AudioWorkletProcessor {
             this._phase = (this._phase + freq / sampleRate) % 1.0;
         }
 
-        if (!this._transform) {
+        if (!this._perChannel) {
             for (let c = 1; c < output.length; c++) output[c].set(ch);
         }
 
@@ -126,6 +147,85 @@ const BUILT_IN_SYNTH_TYPES = new Set([
     "fm",
     "pluck",
 ]);
+
+const ENVELOPE_FLOOR = 0.0001;
+const DEFAULT_SYNTH_ATTACK = 0.0015;
+const STEAL_FADE = 0.003;
+
+function checkVelocity(value) {
+    if (!Number.isFinite(value) || value < 0 || value > 1) {
+        throw new RangeError("velocity must be a finite number between 0 and 1.");
+    }
+    // Both the peak and the exponential release floor must fit an AudioParam float.
+    return Math.fround(value * ENVELOPE_FLOOR) === 0 ? 0 : value;
+}
+
+// Attack/decay are measured from the original onset. A short gate freezes
+// the interpolated level at note-off, even when a Tie later extends the note.
+function onsetLevelAt(shape, elapsed) {
+    if (elapsed < shape.attack) {
+        return shape.initial + (1 - shape.initial) * (elapsed / shape.attack);
+    }
+    if (elapsed < shape.attack + shape.decay) {
+        const progress = (elapsed - shape.attack) / shape.decay;
+        return shape.linear ? 1 + (shape.sustain - 1) * progress : Math.pow(shape.sustain, progress);
+    }
+    return shape.sustain;
+}
+
+function releaseGainAt(voice, time) {
+    const progress = (time - voice.tieReleaseTime) / (voice.endTime - voice.tieReleaseTime);
+    if (voice.gainShape.linear) return voice.tieGainValue * (1 - progress);
+    return voice.tieGainValue * Math.pow(ENVELOPE_FLOOR * voice.gainValue / voice.tieGainValue, progress);
+}
+
+function rampGainTo(gain, value, time, linear) {
+    if (linear) gain.linearRampToValueAtTime(value, time);
+    else gain.exponentialRampToValueAtTime(value, time);
+}
+
+function scheduleRelease(gain, peak, start, duration, linear) {
+    const end = start + duration;
+    if (duration > 0) {
+        rampGainTo(gain, linear ? 0 : ENVELOPE_FLOOR * peak, end, linear);
+        if (linear) return;
+    }
+    gain.setValueAtTime(0, end);
+}
+
+function scheduledVoiceGain(voice, time) {
+    if (time < voice.startTime || time >= Math.min(voice.endTime, voice.bufferEndTime ?? Infinity)) return 0;
+    const shape = voice.gainShape;
+    if (!shape) return voice.gainValue;
+    if (time < shape.gateEnd) {
+        return voice.gainValue * onsetLevelAt(shape, time - voice.startTime);
+    }
+    if (time <= voice.tieReleaseTime) return voice.tieGainValue;
+    return releaseGainAt(voice, time);
+}
+
+// cancelScheduledValues also erases the endpoint of a ramp crossing the
+// cutoff. Reinstall that shortened ramp on engines without cancelAndHold.
+function holdGainAt(voice, time) {
+    const gain = voice.gainNode.gain;
+    if (typeof gain.cancelAndHoldAtTime === "function") {
+        gain.cancelAndHoldAtTime(time);
+        return;
+    }
+    gain.cancelScheduledValues(time);
+    const shape = voice.gainShape;
+    if (!shape || time <= voice.startTime || time > voice.endTime) return;
+    const elapsed = time - voice.startTime;
+    const attackEnd = voice.startTime + shape.attack;
+    if (time <= shape.gateEnd && time <= attackEnd) {
+        const level = shape.initial + (1 - shape.initial) * Math.min(1, elapsed / shape.attack);
+        gain.linearRampToValueAtTime(voice.gainValue * level, time);
+    } else if (time <= shape.gateEnd && shape.decay > 0 && time <= attackEnd + shape.decay) {
+        rampGainTo(gain, voice.gainValue * onsetLevelAt(shape, elapsed), time, shape.linear);
+    } else if (time > voice.tieReleaseTime) {
+        rampGainTo(gain, releaseGainAt(voice, time), time, shape.linear);
+    }
+}
 
 // getChannelData() returns the AudioBuffer's LIVE internal Float32Array; posting
 // it with a transfer list would detach and corrupt the AudioBuffer for every
@@ -165,6 +265,8 @@ export const TrackVoiceManager = {
         this._activeVoices = new Map();
         this._retiredVoices = new Set();
         this._envelope = null;
+        this._velocity = 1;
+        this._oneShot = false;
         this._sampleUrl = null;
         this._sampleBuffer = null;
         this._sampleLoading = null;
@@ -192,6 +294,8 @@ export const TrackVoiceManager = {
     },
 
     _copySplitSource(parent) {
+        this._velocity = Array.isArray(parent._velocity) ? [...parent._velocity] : parent._velocity;
+        this._oneShot = parent._oneShot;
         this._useSample = parent._useSample;
         this._sampleUrl = parent._sampleUrl;
         this._sampleBuffer = parent._sampleBuffer;
@@ -473,12 +577,42 @@ export const TrackVoiceManager = {
     },
 
     /**
-     * Customizes active envelope settings (attack, decay, sustain, release).
+     * Configure the per-note ADSR and select linear or exponential decay/release.
      * @param {Object} options - Envelope ADSR configurations.
      * @returns {TrackVoiceManager} this
      */
     envelope(options) {
+        if (options?.curve !== undefined && options.curve !== "linear" && options.curve !== "exponential") {
+            throw new TypeError("envelope() curve must be 'linear' or 'exponential'.");
+        }
         this._envelope = options || null;
+        return this;
+    },
+
+    /** Set note intensity, or a repeating pattern on the top-level rhythmic grid. */
+    velocity(value) {
+        if (Array.isArray(value)) {
+            if (!value.length) throw new RangeError("velocity pattern must contain at least one value.");
+            // Array.from visits holes as undefined and only assigns after every value validates.
+            this._velocity = Array.from(value, checkVelocity);
+        } else {
+            this._velocity = value === null ? 1 : checkVelocity(value);
+        }
+        return this;
+    },
+
+    _eventVelocity(event) {
+        if (event?.velocity !== undefined) return checkVelocity(event.velocity);
+        if (!Array.isArray(this._velocity)) return this._velocity;
+        const step = event?.velocityStep ?? Math.floor((event?.startTime ?? 0) * this._patternTopLevelSteps + 1e-9);
+        const length = this._velocity.length;
+        return this._velocity[(step % length + length) % length];
+    },
+
+    /** Let an untied plain sample play to the end of its pitched buffer. */
+    oneShot(enabled = true) {
+        if (typeof enabled !== "boolean") throw new TypeError("oneShot() requires a boolean.");
+        this._oneShot = enabled;
         return this;
     },
 
@@ -610,6 +744,24 @@ export const TrackVoiceManager = {
         }
     },
 
+    _reserveVoice(startTime) {
+        this._cleanupActiveVoices();
+        if (!(this._activeVoices.size >= this._voiceLimit)) return true;
+
+        // A lookahead window can contain several non-overlapping notes. Keep
+        // their audio connected until rendered without counting expired gates
+        // against a later onset. A pending tie still owns its boundary.
+        for (const [key, voice] of this._activeVoices) {
+            const gated = voice.endTime > startTime || (voice.endTime === startTime && voice.tieTargets?.length);
+            if (gated && startTime < (voice.bufferEndTime ?? Infinity)) continue;
+            this._retiredVoices.add(voice);
+            this._activeVoices.delete(key);
+        }
+        if (this._activeVoices.size < this._voiceLimit) return true;
+        if (this._voiceMode !== "none") this._stealVoice(this._voiceMode, startTime);
+        return this._activeVoices.size < this._voiceLimit;
+    },
+
     /**
      * Terminates and steals an active scheduling voice using the configured policy.
      * @param {string} mode - Stealing mode ('oldest', 'quietest').
@@ -617,61 +769,45 @@ export const TrackVoiceManager = {
      * @private
      */
     _stealVoice(mode, targetStartTime) {
-        if (!this._activeVoices || this._activeVoices.size === 0) return;
-
+        if (!this._activeVoices || (mode !== "oldest" && mode !== "quietest")) return;
+        const ctx = Motif.ctx;
+        const onset = targetStartTime ?? ctx.currentTime;
         let targetKey = null;
         let targetVoice = null;
-
-        if (mode === "oldest") {
-            let oldestTime = Infinity;
-            for (const [key, voice] of this._activeVoices.entries()) {
-                // Prevent stealing voices that are starting at the exact same time as the new one
-                if (targetStartTime !== undefined && Math.abs(voice.startTime - targetStartTime) < 1e-6) {
-                    continue;
-                }
-                if (voice.startTime < oldestTime) {
-                    oldestTime = voice.startTime;
-                    targetKey = key;
-                    targetVoice = voice;
-                }
-            }
-        } else if (mode === "quietest") {
-            let quietestGain = Infinity;
-            for (const [key, voice] of this._activeVoices.entries()) {
-                if (targetStartTime !== undefined && Math.abs(voice.startTime - targetStartTime) < 1e-6) {
-                    continue;
-                }
-                if (voice.gainValue < quietestGain) {
-                    quietestGain = voice.gainValue;
-                    targetKey = key;
-                    targetVoice = voice;
-                } else if (voice.gainValue === quietestGain) {
-                    if (targetVoice && voice.startTime < targetVoice.startTime) {
-                        targetKey = key;
-                        targetVoice = voice;
-                    }
-                }
+        let bestScore = Infinity;
+        for (const [key, voice] of this._activeVoices) {
+            // Simultaneous chord notes keep their slots in order of submission.
+            if (targetStartTime !== undefined && Math.abs(voice.startTime - onset) < 1e-6) continue;
+            const score = mode === "oldest" ? voice.startTime : scheduledVoiceGain(voice, onset);
+            if (score < bestScore || (score === bestScore && targetVoice && voice.startTime < targetVoice.startTime)) {
+                bestScore = score;
+                targetKey = key;
+                targetVoice = voice;
             }
         }
+        if (!targetVoice) return;
 
-        // If all active voices share the same startTime (simultaneous chord notes),
-        // don't steal — let the caller silently drop the excess note instead of
-        // creating and immediately destroying voices (which causes choking artifacts).
-        if (targetKey === null) return;
-
-        if (targetKey !== null && targetVoice) {
-            const ctx = Motif.ctx;
-            const stopTime = Math.max(ctx.currentTime, Math.min(targetVoice.endTime, targetStartTime ?? ctx.currentTime));
-            safeStop(targetVoice.oscillator, stopTime);
-            targetVoice.endTime = stopTime;
-
-            // Free the scheduling slot now, but retain routing until the audio clock
-            // reaches the replacement onset. Wall-clock timers do not work offline.
-
-            this._retiredVoices.add(targetVoice);
-            this._activeVoices.delete(targetKey);
-            this._cleanupActiveVoices();
+        let stopTime = Math.max(ctx.currentTime, Math.min(targetVoice.endTime, onset));
+        const fadeFrom = Math.max(ctx.currentTime, targetVoice.startTime, stopTime - STEAL_FADE);
+        const gain = targetVoice.gainNode.gain;
+        if (targetVoice.gainShape && stopTime > targetVoice.startTime && stopTime < targetVoice.endTime &&
+            typeof gain?.linearRampToValueAtTime === "function" &&
+            (gain.cancelAndHoldAtTime || gain.cancelScheduledValues)) {
+            // Lookahead normally lets the fade finish at the incoming onset.
+            // An immediate steal gets the remaining milliseconds after it.
+            if (fadeFrom > stopTime - STEAL_FADE) stopTime = Math.min(targetVoice.endTime, fadeFrom + STEAL_FADE);
+            const level = scheduledVoiceGain(targetVoice, fadeFrom);
+            holdGainAt(targetVoice, fadeFrom);
+            gain.setValueAtTime(level, fadeFrom);
+            gain.linearRampToValueAtTime(0, stopTime);
         }
+        safeStop(targetVoice.oscillator, stopTime);
+        targetVoice.endTime = stopTime;
+
+        // Free capacity now and retain routing until the audio clock reaches the cutoff.
+        this._retiredVoices.add(targetVoice);
+        this._activeVoices.delete(targetKey);
+        this._cleanupActiveVoices();
     },
 
     /**
@@ -685,7 +821,7 @@ export const TrackVoiceManager = {
      * @returns {Object} Wrapper object containing node outputs, start, stop and disconnect.
      * @private
      */
-    _createVoiceSource(type, hz, hzTo, isRamp, startTime, duration) {
+    _createVoiceSource(type, hz, hzTo, isRamp, startTime, duration, velocity = 1) {
         const ctx = Motif.ctx;
         let nodes = [];
         let output;
@@ -741,7 +877,8 @@ export const TrackVoiceManager = {
             nodes = [osc];
             output = filter;
         } else if (!["sine", "square", "sawtooth", "triangle", "saw"].includes(type) && Motif.synthRegistry && Motif.synthRegistry.has(type)) {
-            return this._createWorkletVoice(Motif.synthRegistry.get(type).toString(), hz, hzTo, isRamp, duration);
+            const synth = Motif.synthRegistry.get(type);
+            return this._createWorkletVoice(synth, hz, hzTo, isRamp, duration, null, velocity);
         } else {
             let oscType = type || "sine";
             if (oscType === "saw") oscType = "sawtooth";
@@ -787,10 +924,15 @@ export const TrackVoiceManager = {
         return wrapper;
     },
 
-    _createWorkletVoice(fnCode, hz, hzTo, isRamp, duration, inputSource = null) {
+    _createWorkletVoice(callback, hz, hzTo, isRamp, duration, inputSource = null, velocity = 1) {
         const ctx = Motif.ctx;
         ensureSynthWorklet(ctx);
 
+        const code = callback.toString();
+        const stereo = !inputSource && callback.stereo === true;
+        // A split transform receives the isolated source for its physical speaker.
+        // Ordinary mono generators always receive channel zero.
+        const splitChannel = stereo || inputSource ? this._monoChannel : null;
         const outputGain = ctx.createGain();
         let voiceNode = null;
         let _startTime = null;
@@ -807,13 +949,16 @@ export const TrackVoiceManager = {
             voiceNode = new AudioWorkletNode(ctx, "motif-synth-voice", {
                 numberOfInputs: inputSource ? 1 : 0,
                 numberOfOutputs: 1,
-                outputChannelCount: [2],
+                outputChannelCount: [splitChannel == null ? 2 : 1],
             });
 
             voiceNode.port.postMessage({
                 type: "REGISTER_SYNTH",
-                code: fnCode,
+                code,
                 transform: !!inputSource,
+                stereo,
+                firstChannel: splitChannel ?? 0,
+                velocity,
             });
 
             if (_startTime !== null) {
@@ -895,26 +1040,24 @@ export const TrackVoiceManager = {
         const attack = parseDurationToSeconds(env.attack !== undefined ? env.attack : CONSTANTS.ENVELOPE.DEFAULT_ATTACK, Motif.tempo, Motif.beatsPerBar);
         const decay = parseDurationToSeconds(env.decay !== undefined ? env.decay : CONSTANTS.ENVELOPE.DEFAULT_DECAY, Motif.tempo, Motif.beatsPerBar);
         const sustain = env.sustain !== undefined ? env.sustain : CONSTANTS.ENVELOPE.DEFAULT_SUSTAIN;
-        const release = parseDurationToSeconds(env.release !== undefined ? env.release : CONSTANTS.ENVELOPE.DEFAULT_RELEASE, Motif.tempo, Motif.beatsPerBar);
+        const releaseSetting = env.release !== undefined ? env.release : CONSTANTS.ENVELOPE.DEFAULT_RELEASE;
+        const release = parseDurationToSeconds(releaseSetting, Motif.tempo, Motif.beatsPerBar);
 
+        const linear = env.curve === "linear";
         const peakVal = safeGainVal;
-        const sustainLevel = Math.max(0.0001, sustain);
+        const initial = linear ? 0 : ENVELOPE_FLOOR;
+        const sustainLevel = Math.max(initial, sustain);
         const sustainVal = sustainLevel * safeGainVal;
-        const floorVal = 0.0001 * safeGainVal;
         const off = startTime + duration;
 
         const attackEnd = startTime + attack;
         const decayEnd = attackEnd + decay;
-        let valAtOff = sustainVal;
-        if (off < attackEnd) {
-            valAtOff = floorVal + (peakVal - floorVal) * (duration / attack);
-        } else if (off < decayEnd) {
-            valAtOff = peakVal * Math.pow(sustainVal / peakVal, (off - attackEnd) / decay);
-        }
+        const shape = { attack, decay, initial, sustain: sustainLevel, releaseSetting, gateEnd: off, linear };
+        const valAtOff = safeGainVal * onsetLevelAt(shape, duration);
 
         // Truncate each phase with its original ramp type. A set at note-off
         // before an untruncated endpoint would erase the preceding interpolation.
-        voiceGain.gain.setValueAtTime(floorVal, startTime);
+        voiceGain.gain.setValueAtTime(initial * safeGainVal, startTime);
         if (attack > 0) {
             voiceGain.gain.linearRampToValueAtTime(off < attackEnd ? valAtOff : peakVal, Math.min(off, attackEnd));
         } else {
@@ -922,7 +1065,7 @@ export const TrackVoiceManager = {
         }
         if (off >= attackEnd) {
             if (decay > 0) {
-                voiceGain.gain.exponentialRampToValueAtTime(off < decayEnd ? valAtOff : sustainVal, Math.min(off, decayEnd));
+                rampGainTo(voiceGain.gain, off < decayEnd ? valAtOff : sustainVal, Math.min(off, decayEnd), linear);
             } else {
                 voiceGain.gain.setValueAtTime(sustainVal, attackEnd);
             }
@@ -930,11 +1073,29 @@ export const TrackVoiceManager = {
         if (releaseTime > off || off >= decayEnd) {
             voiceGain.gain.setValueAtTime(valAtOff, releaseTime);
         }
-        if (release > 0) {
-            voiceGain.gain.exponentialRampToValueAtTime(floorVal, releaseTime + release);
+        scheduleRelease(voiceGain.gain, safeGainVal, releaseTime, release, linear);
+        return { duration: releaseTime - startTime + release, holdValue: valAtOff, shape };
+    },
+
+    _scheduleVoiceGain(voiceGain, start, duration, level, releaseTime, buffer, oneShot = false) {
+        if (this._envelope) {
+            return this._scheduleAdsrGain(voiceGain, start, duration, level, false, releaseTime);
         }
-        voiceGain.gain.setValueAtTime(0, releaseTime + release);
-        return { duration: releaseTime - startTime + release, holdValue: valAtOff };
+        const gain = voiceGain.gain;
+        const attack = !buffer && typeof gain.linearRampToValueAtTime === "function"
+            ? Math.min(duration, DEFAULT_SYNTH_ATTACK) : 0;
+        const shape = { attack, decay: 0, initial: 0, sustain: 1, gateEnd: start + duration };
+        gain.setValueAtTime(attack ? 0 : level, start);
+        if (attack) gain.linearRampToValueAtTime(level, start + attack);
+
+        if (oneShot) return { duration, holdValue: level, shape };
+        const release = buffer
+            ? (this._useSampler ? parseDurationToSeconds(this._samplerRelease, Motif.tempo, Motif.beatsPerBar) : .005)
+            : .015;
+        gain.setValueAtTime(level, releaseTime);
+        if (release > 0) gain.exponentialRampToValueAtTime?.(ENVELOPE_FLOOR * level, releaseTime + release);
+        gain.setValueAtTime(0, releaseTime + release);
+        return { duration: releaseTime - start + release, holdValue: level, shape };
     },
 
     /**
@@ -948,14 +1109,8 @@ export const TrackVoiceManager = {
      */
     _playAudioBuffer(buffer, startTime, duration, playbackRate = 1.0, event = null) {
         const ctx = Motif.ctx;
-        this._cleanupActiveVoices();
-
-        if (this._activeVoices.size >= this._voiceLimit) {
-            if (this._voiceMode === "none") return;
-            this._stealVoice(this._voiceMode, startTime);
-            // If steal was a no-op (all voices are same-startTime chord notes), drop this note
-            if (this._activeVoices.size >= this._voiceLimit) return;
-        }
+        const velocity = this._eventVelocity(event);
+        if (velocity === 0 || !this._reserveVoice(startTime)) return;
 
         let source;
         const useGranular = !!(this._fitDuration && this._fitOptions && this._fitOptions.mode === "stretch" && typeof AudioWorkletNode !== "undefined");
@@ -1021,34 +1176,27 @@ export const TrackVoiceManager = {
         }
 
         const voiceGain = ctx.createGain();
-        const safeGainVal = 1.0;
-        let actualDuration = duration;
-        let tieGainValue = safeGainVal;
-        const releaseTime = Math.max(startTime + duration, event?.tieReleaseTime || 0);
-
-        if (this._envelope) {
-            const envelope = this._scheduleAdsrGain(voiceGain, startTime, duration, safeGainVal, !!event?.tied, releaseTime);
-            actualDuration = envelope.duration;
-            tieGainValue = envelope.holdValue;
-        } else {
-            voiceGain.gain.setValueAtTime(safeGainVal, startTime);
-            const release = (this._useSampler) ? parseDurationToSeconds(this._samplerRelease, Motif.tempo, Motif.beatsPerBar) : 0.005;
-            const off = releaseTime;
-            actualDuration = off - startTime + release;
-            voiceGain.gain.setValueAtTime(safeGainVal, off);
-            voiceGain.gain.exponentialRampToValueAtTime(0.0001 * safeGainVal, off + release);
-            voiceGain.gain.setValueAtTime(0, off + release);
-        }
+        const naturalDuration = buffer.duration / playbackRate;
+        const oneShot = this._oneShot && this._useSample && !this._envelope && !event?.tied &&
+            !this._slices && this._sliceIndices === null && !this._fitDuration &&
+            Number.isFinite(naturalDuration) && naturalDuration > 0;
+        if (oneShot) duration = naturalDuration;
+        const releaseTime = oneShot ? startTime + duration : Math.max(startTime + duration, event?.tieReleaseTime || 0);
+        const envelope = this._scheduleVoiceGain(voiceGain, startTime, duration, velocity, releaseTime, true, oneShot);
+        const actualDuration = envelope.duration;
 
         if (this._dspCallback) {
             const note = event?.value;
             const hz = this._freqPattern ? Number(note) : midiToHz(note === true ? 60 : note);
-            source = this._createWorkletVoice(this._dspCallback.toString(), Number.isFinite(hz) ? hz : 440, null, false, duration, source);
+            source = this._createWorkletVoice(this._dspCallback, Number.isFinite(hz) ? hz : 440, null, false, duration, source, velocity);
         }
         source.connect(voiceGain);
         voiceGain.connect(this.trackInputNode);
 
-        if (this._slices && buffer === this._sampleBuffer && event) {
+        const sliced = this._slices && buffer === this._sampleBuffer && event;
+        const nativeBuffer = !useGranular && !this._dspCallback && playbackRate > 0;
+        let bufferEndTime = nativeBuffer ? startTime + naturalDuration : Infinity;
+        if (sliced) {
             const sliceDuration = buffer.duration / this._slices;
             let sliceIndex = 0;
 
@@ -1067,6 +1215,9 @@ export const TrackVoiceManager = {
             const baseRate = buffer.duration / parseDurationToSeconds(this._fitDuration, Motif.tempo, Motif.beatsPerBar);
             const realSliceDuration = sliceDuration / (useGranular ? baseRate : playbackRate);
             safeStop(source, startTime + Math.min(actualDuration, realSliceDuration));
+            // This stop cuts the whole slice, including any generating transform.
+            // A Tie can replace the stop, but cannot extend a native buffer's data.
+            if (realSliceDuration > 0 && (nativeBuffer || !event.tied)) bufferEndTime = startTime + realSliceDuration;
         } else {
             source.start(startTime);
             safeStop(source, startTime + actualDuration);
@@ -1078,12 +1229,14 @@ export const TrackVoiceManager = {
             gainNode: voiceGain,
             startTime,
             endTime: startTime + actualDuration,
-            gainValue: safeGainVal,
+            bufferEndTime,
+            gainValue: velocity,
+            gainShape: envelope.shape,
             tieTargets: event?.tieTargets,
             tieCycle: event?.tieCycle,
             tieEndTime: startTime + duration,
             tieReleaseTime: releaseTime,
-            tieGainValue,
+            tieGainValue: envelope.holdValue,
         });
 
         for (const cb of this._sidechainListeners) cb(startTime);
@@ -1091,20 +1244,13 @@ export const TrackVoiceManager = {
 
     _scheduleTieRelease(voice, holdTime, releaseTime) {
         const gain = voice.gainNode.gain;
-        if (typeof gain.cancelAndHoldAtTime === "function") {
-            gain.cancelAndHoldAtTime(holdTime);
-        } else {
-            gain.cancelScheduledValues(holdTime);
-        }
+        holdGainAt(voice, holdTime);
         gain.setValueAtTime(voice.tieGainValue, holdTime);
         gain.setValueAtTime(voice.tieGainValue, releaseTime);
-        const release = this._envelope
-            ? parseDurationToSeconds(this._envelope.release !== undefined ? this._envelope.release : .1, Motif.tempo, Motif.beatsPerBar)
-            : 0;
-        if (release > 0) {
-            gain.exponentialRampToValueAtTime(.0001 * voice.gainValue, releaseTime + release);
-        }
-        gain.setValueAtTime(0, releaseTime + release);
+        // A Tie uses the note's own setting. Musical durations follow the tempo at resubmission.
+        const release = parseDurationToSeconds(voice.gainShape?.releaseSetting, Motif.tempo, Motif.beatsPerBar);
+        scheduleRelease(gain, voice.gainValue, releaseTime, release, voice.gainShape?.linear);
+        if (voice.gainShape) voice.gainShape.gateEnd = Math.min(holdTime, voice.gainShape.gateEnd);
         voice.tieReleaseTime = releaseTime;
         voice.endTime = releaseTime + release;
         safeStop(voice.oscillator, voice.endTime);
@@ -1219,44 +1365,18 @@ export const TrackVoiceManager = {
 
         if (typeof hz !== "number" || isNaN(hz)) return;
 
-        this._cleanupActiveVoices();
-        if (this._activeVoices.size >= this._voiceLimit) {
-            if (this._voiceMode === "none") return;
-            this._stealVoice(this._voiceMode, startTime);
-            // If steal was a no-op (all voices are same-startTime chord notes), drop this note
-            if (this._activeVoices.size >= this._voiceLimit) return;
-        }
+        const velocity = this._eventVelocity(event);
+        if (velocity === 0 || !this._reserveVoice(startTime)) return;
 
-        let voice = this._createVoiceSource(this._synthType, hz, hzTo, isRamp, startTime, glideDuration);
+        let voice = this._createVoiceSource(this._synthType, hz, hzTo, isRamp, startTime, glideDuration, velocity);
         if (voice && this._dspCallback) {
-            voice = this._createWorkletVoice(this._dspCallback.toString(), hz, hzTo, isRamp, glideDuration, voice);
+            voice = this._createWorkletVoice(this._dspCallback, hz, hzTo, isRamp, glideDuration, voice, velocity);
         }
         if (!voice) return;
         const voiceGain = ctx.createGain();
-        const safeGainVal = 1.0;
-
-        let actualDuration = duration;
-        let tieGainValue = safeGainVal;
         const releaseTime = Math.max(startTime + duration, event?.tieReleaseTime || 0);
-
-        if (this._envelope) {
-            const envelope = this._scheduleAdsrGain(voiceGain, startTime, duration, safeGainVal, !!event?.tied, releaseTime);
-            actualDuration = envelope.duration;
-            tieGainValue = envelope.holdValue;
-        } else {
-            voiceGain.gain.setValueAtTime(safeGainVal, startTime);
-            const release = 0.015; // 15ms click preventative fade-out
-            const off = releaseTime;
-            if (typeof voiceGain.gain.exponentialRampToValueAtTime === "function") {
-                voiceGain.gain.setValueAtTime(safeGainVal, off);
-                voiceGain.gain.exponentialRampToValueAtTime(0.0001 * safeGainVal, off + release);
-                voiceGain.gain.setValueAtTime(0, off + release);
-            } else if (typeof voiceGain.gain.setValueAtTime === "function") {
-                voiceGain.gain.setValueAtTime(safeGainVal, off);
-                voiceGain.gain.setValueAtTime(0, off + release);
-            }
-            actualDuration = off - startTime + release;
-        }
+        const envelope = this._scheduleVoiceGain(voiceGain, startTime, duration, velocity, releaseTime, false);
+        const actualDuration = envelope.duration;
 
         voice.output.connect(voiceGain);
         voiceGain.connect(this.trackInputNode);
@@ -1269,12 +1389,13 @@ export const TrackVoiceManager = {
             gainNode: voiceGain,
             startTime,
             endTime: startTime + actualDuration,
-            gainValue: safeGainVal,
+            gainValue: velocity,
+            gainShape: envelope.shape,
             tieTargets: event?.tieTargets,
             tieCycle: event?.tieCycle,
             tieEndTime: startTime + duration,
             tieReleaseTime: releaseTime,
-            tieGainValue,
+            tieGainValue: envelope.holdValue,
         });
 
         for (const cb of this._sidechainListeners) cb(startTime);

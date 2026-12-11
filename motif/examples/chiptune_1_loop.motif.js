@@ -1,9 +1,13 @@
+// Title: Chiptune 1 — Loop
+Motif.beatsPerBar = 4;
+Motif.swing(0);
+Motif.sampleSeed(0);
 Motif.setTempo(135);
 
 // Crisp, punchy mastering with a slight low-end boost
 Motif.master({
     gain: 0.8,
-    limiter: true,
+    limiter: { ceiling: -1, release: 0.1 },
     eq: { low: 2.0, mid: 0.0, high: 1.5 },
 });
 

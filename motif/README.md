@@ -4,13 +4,37 @@ Motif is a declarative, native-JavaScript Domain-Specific Language (DSL) for alg
 
 ## Browser playground
 
-Serve this directory over HTTP and open `index.html`. The server must expose the parent directory too: the page loads `../one.js`, `../md-renderer.js`, and `../one.css` alongside this project's `motif/` directory. These parent vendors are supplied by the surrounding application and are not included here.
+Serve the bundle's parent directory over HTTP and open `motif/index.html`. The server must expose the parent directory too: the page loads the supplied `../one.js`, `../md-renderer.js`, and `../one.css` alongside this project's `motif/` directory.
 
-`one.js` must expose `globalThis.one` with async-compatible `prompt(message, defaultValue)`, `confirm(message)`, `alert(message)`, and `storage.get(key)` / `storage.set(key, value)`. The Markdown renderer must expose `globalThis.renderMarkdownFileToElement(path, selector)` for the documentation dialog. Missing script features produce a warning in the playground log; editing, compilation, and playback remain available, while the affected preset, persistence, or documentation features are unavailable. Vendor operation failures are reported in the log. `one.css` supplies the surrounding application's shared styling.
+The supplied `one.js` classic script declares the global binding `one`. The playground uses its async-compatible `prompt(message, defaultValue)`, `confirm(message)`, `alert(message)`, `storage.get(key)`, and `storage.set(key, value)`. The Markdown renderer exposes `globalThis.renderMarkdownFileToElement(path, selector)` for the documentation dialog. The playground log identifies missing helpers and reports vendor operation errors. `one.css` supplies the surrounding application's shared styling.
+
+Select a composition to put its name in the page URL. Bookmark it or open different scores in separate tabs, for example `motif/index.html?score=chiptune_1.motif.js` and `motif/index.html?score=soundscape.motif.js`. Reloading honors the URL before the last saved selection. Custom links contain only the name and require the composition in this browser's storage for the same site.
 
 Live edits preserve the current arrangement position and pattern phase. Replacement tracks use their previous playback origin; newly added tracks join the current transport position. Changes affect upcoming onsets, without replaying notes or cycle callbacks from elapsed cycles. Pausing cancels a pending automatic apply; edits made while paused are applied when resuming. Use Restart to replay from the beginning. The progress display follows the same beat timeline as scheduling, including tempo changes.
 
+The playground's recording control captures the post-master output, including EQ, optional compression, and limiting, and downloads stereo 24-bit PCM WAV with TPDF dither. `Motif.masterOutput` is the stable output tap for metering or recording; connections to it survive master compressor/limiter changes. Keep its unity gain when you need the configured limiter ceiling.
+
 ## Render a song to WAV
+
+### Native Node.js renderer
+
+The optional native renderer requires Node.js 22 or later. Install its locked runtime once:
+
+```sh
+npm ci --prefix tools/render-native
+node tools/render-native/render.mjs examples/chiptune_1.motif.js song.wav 120 48000
+npm test --prefix tools/render-native
+```
+
+This renders 120 seconds of stereo 24-bit PCM at 48 kHz, including any release and effect tails within that window. See [native renderer usage and limits](tools/render-native/README.md) for duration, sample paths, looping and supported score behavior.
+
+After installing this optional runtime, enable the native checks in the main suite on a POSIX shell with:
+
+```sh
+MOTIF_OFFLINE_AUDIO_MODULE="$PWD/tools/render-native/node_modules/node-web-audio-api/index.js" npm test
+```
+
+### Chromium/container renderer
 
 Requires Python 3.9+ and rootless Podman on Linux. Node, Playwright, and Chromium run inside the container; no Python packages are needed. The first run downloads the pinned image and installs `playwright-core` from its lockfile; subsequent runs reuse the build cache.
 
@@ -64,7 +88,7 @@ Use `setTempo()` and `rampTempo()` for tempo changes during playback. They take 
 Await `Motif.start()` to know when playback begins. A stop, pause, or newer start cancels a pending launch and resolves its promise with
 `undefined` immediately, even if its resource or context-resume operation never settles. A cancelled request cannot later start scheduling; late resource/resume failures remain logged. Active resume and enabled-limiter failures still reject startup. A restart after an engine pause/stop waits for any pending suspension before resuming. Startup waits for engine resources and the current sample/sampler loads of registered schedulable tracks, including asynchronous adoption of registered AudioBuffers. Replacing a track's source or removing the track while it loads makes startup follow the current registered sources; a superseded request cannot hold startup open or overwrite its replacement. A failed sample load logs an error and leaves that source silent. Samplers wait for all zones to settle, log failed zones, and use the nearest successfully loaded zone; an empty or wholly failed sampler stays silent. These source failures do not reject startup; an unavailable enabled master limiter still rejects it. During playback, events for a loading or failed sample/sampler source are skipped without creating an oscillator or replaying missed notes. Assigning a new sample clears the previous sample immediately. Failed URL loads are evicted from the shared buffer cache so assigning the source again can retry.
 
-When every track with a nonempty pattern has a finite stop boundary, transport stops at the latest boundary and calls `Motif.onPlaybackFinished({ looped })` once. Slice-only and all-rest patterns count toward this timing; empty patterns do not. A track with a nonempty pattern and no finite stop keeps playback open. Trailing empty `Arrange()` sections extend the duration, and `{ loop: true }` restarts the arrangement after completion.
+When every track with a nonempty pattern has a finite stop boundary, transport stops after the latest boundary and the submitted audio have finished, then calls `Motif.onPlaybackFinished({ looped })` once. Slice-only and all-rest patterns count toward this timing; empty patterns do not. A track with a nonempty pattern and no finite stop keeps playback open. Trailing empty `Arrange()` sections extend the duration. Nonlooping playback drains supported chorus and reverb paths; `{ loop: true }` restarts on the musical boundary.
 
 ```javascript
 Motif.setTempo(120); // Quarter-note beat = 500ms; default bar = 2 seconds
@@ -152,7 +176,21 @@ The `Track` object is the primary unit of execution. It represents an independen
 
 * `.note(pattern: Array<number | string | Ramp | Parallel | Tie | null>)`: Specifies pitch data. Accepts MIDI numbers, note-name strings, `Ramp(from, to, duration?)` step values (for in-step glides), `Parallel(...)` (for chordal stacks at a single step), `Tie` (hold the preceding note or chord without retriggering; all held voices release after the final Tie), and `null` (rest). Without `.scale()`, numbers are MIDI; with it, use integer scale degrees. Note-name strings must include octaves and bypass degree mapping.
 * `.freq(pattern: Array<number>)`: Specifies pitch in Hz, bypassing scale-degree mapping; also accepts pitch Ramp steps.
-* `.envelope(options: Object)`: Defines the ADSR amplitude curve (attack, decay, sustain, release).
+* `.envelope(options: Object)` sets the per-note amplitude envelope for synths, samples and mapped samplers. Attack, decay and release accept seconds or Motif durations. Sustain is a level relative to the note's velocity. Attack rises linearly. The optional `curve` selects `'exponential'` (default) or `'linear'` decay and release. A linear envelope can decay to exactly zero. For example, `.envelope({ attack: 0.15, decay: 0, sustain: 1, release: 2, curve: 'linear' })` reaches half the held amplitude one second after note-off and silence after two seconds. If the gate ends during attack or decay, release starts at the level reached there. A Tie holds that level and keeps the original note's curve and release setting through track edits. When a Tie is scheduled, a musical release duration uses the tempo then in effect.
+* `.velocity(value: number | number[] | null)`: Sets note intensity in `0..1`, default `1`. A scalar applies to every onset; a nonempty array follows the transformed, unswung top-level rhythmic grid and continues across cycles. Rests occupy positions, and simultaneous chord tones and subdivisions share their parent slot's intensity. `null` restores `1`. An event modifier can set `event.velocity` to override one onset. Setters reject invalid values atomically; an invalid event override is logged and skipped. Zero intensity creates no voice and triggers no sidechain. Ties keep their initiating note's intensity. Velocity controls linear amplitude: `0.5` is approximately −6 dB, independently of track gain and volume. Expressive instruments also use it to shape their strike or spectrum.
+* `.oneShot(enabled?: boolean)`: With no argument or `true`, plays an untied plain sample through its full natural duration at the selected pitch. `false` restores ordinary gating. Explicit ADSR, Tie-linked notes, chop, slice patterns, either fit mode, mapped samplers and synths keep their existing gate behavior. Use it for cymbals and other percussion whose natural tails should survive a short sequence step.
+
+Unshaped synths start with a 1.5 ms linear attack to prevent a hard discontinuity. Sample transients and an explicit `.envelope({ attack: 0, ... })` retain immediate onset.
+
+```javascript
+Track('cross-stick')
+  .sample('studio-cross-stick')
+  .note([60, null, 60, null])
+  .stepLength('1/8')
+  .velocity([0.85, 1, 0.55, 1])
+  .oneShot()
+  .volume(-13);
+```
 
 ### Mixing & Spatialization
 
@@ -160,10 +198,13 @@ The `Track` object is the primary unit of execution. It represents an independen
 * `.volume(db: number | string | Signal)`: Attenuates track level using dB values. Accepts numeric dB values (e.g. `-15`), parsed decibel strings (e.g. `'-15dB'`), or a control signal for continuous modulation.
 * `.pan(amount: number | Signal)`: Positions the track in the stereo field (-1.0 full left, 0.0 center, 1.0 full right). Accepts a static value or a control signal (e.g., an LFO).
 * `.filter(options: Object)`: Configures a track-level biquad filter. `type`, `cutoff` (number or Signal), `resonance` (number only — static; modulate via `.modulate('filter.resonance', source, { depth })`).
+* `.highpass({ cutoff, resonance })` adds a second biquad to a Track immediately after `.filter()` and before distortion, spatial effects and sends. Use both to set the lower and upper edges of a part. A numeric cutoff runs from 0 Hz to half the context sample rate. A Signal supplies the absolute cutoff in Hz. Resonance is the Web Audio high-pass `Q` in dB (about −770.64 to +770.64). Defaults are 350 Hz and 1 dB. Repeated calls update one insert and preserve omitted settings. With `.splitStereo(right => …)`, configure `right.highpass(…)` separately for the right channel.
 * `.distort(amount: number)`: Applies waveshaper distortion/saturation to the track signal chain (0.0 to 100+).
 * `.eq(options: Object)`: Applies a track-level three-band EQ. Bands `low`, `mid`, `high` can be defined as a number (gain) or an object `{ gain, frequency, Q }`. Bands also support modulation. Low-shelf default is 320Hz, peaking mid default is 1000Hz (Q=1), high-shelf default is 3200Hz.
 * `.compress(options: Object)`: Applies a track-level compressor. All options (`threshold`, `knee`, `ratio`, `attack`, `release`) support control signals/modulators.
-* `.delay(options: Object)`: Adds a feedback-delay (echo) effect. Sugar that lazily creates a dedicated internal feedback bus (`<id>__delay`) and routes the track into it via a send. `time` is the delay length as seconds or a musical duration string (initial default `"3/16"`) and must resolve to between the 128-frame safety delay and 60 seconds, inclusive; unsupported values throw a `RangeError`. `feedback` is the loop amount in `0..0.95` controlling tail length (default `0.3`). Repeated calls reuse the same bus; an explicit `time` updates its rhythm, while omitting `time` preserves the current delay. For a delay shared across multiple tracks, build the bus manually instead (see Buses & Feedback Loops).
+* `.delay(options: Object)`: Adds a wet echo through a dedicated internal bus (`<id>__delay`). `time` is seconds or a musical duration string (initial default `"3/16"`) and must resolve to between the 128-frame safety delay and 60 seconds, inclusive. `feedback` is the repeat amount in `0..0.95` (default `0.3`). `wet` is the linear first-echo level in `0..1` (default `0.5`); feedback zero still produces that first echo. The send is pre-fader and contributes no immediate dry copy. Repeated calls reuse the bus and preserve omitted `time`, `wet` and `feedback`; the initial feedback is `0.3`. For shared delay routing, see Buses & Feedback Loops; public `Bus.feedback()` retains its immediate input path.
+* `.reverb(options?: Object)`: Adds a stereo room with early reflections and a diffuse, frequency-dependent decay. Available on Track and Bus; see the spatial insert controls below.
+* `.chorus(options?: Object)`: Adds two gently modulated stereo delays. Available on Track and Bus; see the spatial insert controls below.
 * `.mute(state?: boolean)`: Mutes the track if `true` or toggles mute state if omitted.
 * `.unmute()`: Unmutes the track.
 * `.s()`: Chainable alias for `.solo()`.
@@ -174,9 +215,49 @@ The `Track` object is the primary unit of execution. It represents an independen
 
 Cycle modifiers are evaluated once per scheduled cycle, and their transformed events stay fixed across scheduler ticks. Calling `.note()`, `.freq()`, `.seed()`, or adding a modifier rebuilds the remaining events in the current cycle; already-scheduled notes are unaffected. Cycles skipped during a scheduling stall do not run modifier callbacks. Transport resets discard retained events and reset smooth chord-voicing history.
 
+#### Spatial insert controls
+
+Chorus precedes reverb, after compression and before pre-fader sends. Neither insert allocates its processing nodes until first used. Repeated calls update the same insert and preserve omitted settings. Numeric changes are smoothed; room changes crossfade without replacing the public track output.
+
+| Reverb option | Default | Range and meaning |
+|---|---:|---|
+| `mix` | `0.18` | `0..1`, equal-power dry/wet blend |
+| `decay` | `1.65` | `0.15..6` seconds, approximate mid-band RT60 |
+| `preDelay` | `0.018` | `0..0.25` seconds before the room |
+| `damping` | `0.55` | `0..1`, higher values shorten high-frequency decay |
+| `width` | `0.85` | `0..1`, wet stereo width; zero centers the return |
+| `lowCut` | `85` | `20..1200` Hz, wet excitation high-pass |
+
+| Chorus option | Default | Range and meaning |
+|---|---:|---|
+| `mix` | `0.22` | `0..1`, equal-power dry/wet blend |
+| `rate` | `0.34` | `0.05..3` Hz, base modulation rate |
+| `depth` | `0.0028` | `0..0.008` seconds, delay excursion |
+| `width` | `0.85` | `0..1`, wet stereo width |
+| `lowCut` | `135` | `20..1200` Hz, wet excitation high-pass |
+
+Mix zero passes the original stereo signal; mix one is wet-only. Equal-power mixing can increase the level of correlated dry and wet signals, so leave headroom. High-pass filtering affects the wet path only. Invalid or nonfinite controls throw before changing the insert.
+
+```javascript
+const room = Bus('small-room')
+  .reverb({ mix: 1, decay: 1.4, preDelay: 0.018, damping: 0.65 })
+  .volume(-15);
+
+Track('keys')
+  .synth('studio-felt-piano')
+  .note([Parallel('D3', 'F3', 'A3', 'E4'), null])
+  .stepLength('1b')
+  .envelope({ attack: 0.003, decay: 1.6, sustain: 0.12, release: 0.8 })
+  .chorus({ mix: 0.12, depth: 0.0015 })
+  .volume(-17)
+  .send(room, 0.12);
+```
+
+Sends are pre-fader: lowering the track's `.volume()` does not lower its room send. Adjust send amount or bus volume to preserve the intended balance.
+
 ### Polyphony
 
-* `.voices(count: number, mode?: string)`: Sets the maximum simultaneous voices for a polyphonic synth. `mode` determines the voice-stealing algorithm (`'oldest'` | `'quietest'` | `'none'`).
+* `.voices(count: number, mode?: string)`: Sets the maximum simultaneous voices for a polyphonic synth. `mode` determines the voice-stealing algorithm (`'oldest'` | `'quietest'` | `'none'`). Quietest compares the scheduled envelope level at the incoming onset, including velocity, tie extensions, release and known sample exhaustion. A stolen voice fades over 3 ms while the new note starts on time.
 
 ```javascript
 Track('bassline')
@@ -184,6 +265,7 @@ Track('bassline')
   .note(['C2', 'Eb2', null, 'G1'])
   .envelope({ attack: 0.01, decay: 0.2, sustain: 0.5, release: 1.2 })
   .filter({ type: 'lowpass', cutoff: 350, resonance: 1.0 })
+  .highpass({ cutoff: 42, resonance: 0 })
   .gain(0.9)
   .pan(-0.3);
 
@@ -410,7 +492,7 @@ Tracks can directly modulate the parameters of other tracks at the sample rate. 
 Methods & parameters:
 
 * `.modulate(parameter: string, source: Track, options: Object)`: Modulate a track parameter with another track's audio output.
-* `.sidechain(target: Track | string, options?: Object)`: Amplitude ducking driven by another track (commonly known as `duck`). Accepts either a Track instance or a track's unique string ID (e.g. `'kick'`). If the target track has not yet been instantiated, the connection is queued dynamically. `options` accepts `attack` (default: `0.005`s) and `release` (default: `0.2`s). Each trigger ducks the receiver to a fixed linear gain of `0.0001`, then returns to unity; depth is not configurable. `bass.sidechain(kick)` ducks the bass when the kick triggers, not the reverse.
+* `.sidechain(target: Track | string, options?: Object)`: Amplitude ducking driven by another track. Accepts a Track instance or its unique string ID; unresolved IDs are connected when that source appears. `attack` defaults to `0.005` seconds and `release` to `0.2` seconds. `depthDb` is positive attenuation in `0..96` dB, default `80` for compatibility. Use roughly `3..8` dB for a gentle rhythmic duck. Retriggers start from the current duck level and recover smoothly. `bass.sidechain(kick)` ducks the bass when the kick triggers, not the reverse.
 
 ```javascript
 const modSource = Track('mod').synth('sine').note([100, 200]).mute();
@@ -456,6 +538,7 @@ The context contains:
 * `sampleRate`: the audio context's sample rate in Hz.
 * `channel`: zero-based output channel index. Mono inputs are duplicated to stereo.
 * `state`: a mutable object retained for this voice and channel; each new note starts with an empty object.
+* `velocity`: the initiating note's normalized intensity, default `1`. The voice gain already applies it to amplitude; use this field for timbre or articulation without multiplying amplitude twice.
 
 ```javascript
 Track('generative_wave')
@@ -467,6 +550,20 @@ Track('generative_wave')
 This example produces a 440 Hz sine. For a source transform, `.dsp(context => context.i * 0.5)` halves each source sample. Replacing `.dsp()` affects subsequently allocated voices; active voices retain their callback. `splitStereo()` copies the callback at split time.
 
 The callback is serialized and evaluated in AudioWorklet scope: surrounding song variables, imports, DOM APIs, and closures are unavailable. Use context fields, `Math`, literals, and `context.state`; define helper functions inside the callback. Do not write Web Audio output arrays or return a processor-lifetime boolean. Worklet render blocks are handled internally; sample accumulation such as an FFT requires your own buffer in `state`.
+
+Use an arrow function or ordinary function declaration whose `Function#toString()` result is a valid function expression. Bound/native functions and object-method shorthand references do not provide that form. Compilation errors, thrown exceptions and invalid sample returns are reported to the host; offline export fails instead of publishing a silent success.
+
+Custom registered sources can opt into stereo by setting the function's own `stereo` property before adding it to `Motif.synthRegistry`. The callback then runs separately for channels 0 and 1, with independent initially empty state and shared note time, phase, frequency and velocity. Return one scalar sample each time. Ordinary registered generators still run once per frame and copy their output to both channels. A `.dsp()` source transform remains a per-channel operation. Under `.splitStereo()`, each branch evaluates its physical channel. Velocity and one-shot settings are copied at split time; later changes remain independent.
+
+```javascript
+function stereoTone(context) {
+  const center = 0.32 * Math.sin(2 * Math.PI * context.p);
+  const side = 0.025 * Math.sin(4 * Math.PI * context.p + 0.3 * Math.sin(context.t));
+  return center + (context.channel === 0 ? side : -side);
+}
+stereoTone.stereo = true;
+Motif.synthRegistry.set('my-stereo-tone', stereoTone);
+```
 
 ---
 
@@ -509,7 +606,9 @@ Track('microtonal')
 
 `bars` counts transport bars (`Motif.beatsPerBar` quarter-note beats each), independently of track step/loop lengths. Windows, musical phase, section gain ramps, and final stop integrate BPM through `_beatAtTime()`/`_timeAtBeat()`. Empty final sections count toward duration. Automatic offline duration evaluates scheduled tempo callbacks in a disposable scheduler probe before rendering.
 
-For non-looping playback, the final boundary stops new arranged onsets while submitted notes finish their gates and releases. The transport and WAV recording remain active until these voices and the master limiter's buffered output finish; the progress display stays at 100% and shows "Arrangement complete" during this interval. Delay/reverb effect tails do not extend completion. Explicit `Motif.stop()` still cancels voices immediately. Arrangement loops restart at their section boundary without an added release delay.
+For non-looping playback, the final boundary stops new arranged onsets while submitted notes finish their gates and releases. The transport and WAV recording remain active through these notes, supported track and shared-bus chorus/reverb paths, and their buffered master output. Existing trailing empty bars absorb this drain time. The progress display stays at 100% and shows "Arrangement complete" during the remaining tail. Resonant biquad filters, recursive feedback repeats and externally connected graphs can continue sounding past this deadline. Add empty arrangement bars when their decay needs extra time.
+
+Explicit `Motif.stop()` cancels voices and clears the chorus/reverb history while preserving their settings. `Motif.pause()` preserves that history for resuming. Arrangement loops restart at their section boundary without an added release or spatial delay.
 
 Tracks omitted from every section retain unrestricted activity unless separately bounded or muted. Section `tracks` must contain instances, not IDs or factory functions; values without `start()`/`stop()` are silently skipped. `{ tracks: [lead.note(a)] }` followed by `{ tracks: [lead.note(b)] }` immediately edits the same object twice, so both sections use the final pattern `b`. Use separate uniquely named tracks for different section patterns, and reuse an instance only when configuration should remain shared. Calling `Track('lead')` again creates a replacement registry entry rather than retrieving the instance.
 
@@ -630,6 +729,9 @@ Motif includes a rich suite of built-in DSP synthesizers and procedurally genera
     * `'ambient-bell'`: FM bell with inharmonic overtone decay.
     * `'tine-fm'`: Generative kalimba with thumb click transient.
     * `'karplus-strong'`: Physically modeled plucked string (guitar/harp).
+    * `'studio-felt-piano'`: Soft hammer attack, damped partials and velocity-sensitive brightness.
+    * `'studio-finger-bass'`: Rounded fingered-string bass with a restrained pluck transient.
+    * `'studio-clarinet'`: Focused reed tone with odd-harmonic warmth and a gradual breath onset.
     * `'pad-choir'`: Formant-filtered choral pad generating an "Ah" vowel.
     * `'synth-brass'`: Resonant lowpass swept sawtooth brass section.
     * `'organ-drawbar'`: Additive tonewheel organ with percussion transient and rotary vibrato/tremolo.
@@ -639,6 +741,10 @@ Motif includes a rich suite of built-in DSP synthesizers and procedurally genera
     * `'hollow-wood-flute'`: Breath/vibrato modulated flute with woody overtones.
     * `'gamelan-saron'`: Inharmonic FM model of a bronze metallophone.
     * `'suling-flute'`: Traditional bamboo flute modeled via SVF filtered noise.
+* **Studio Stereo Instruments:**
+    * `'studio-silk-pad'`: Centered harmonic body with two gently detuned sections and a gradual upper-register bloom. Hold chords long enough for the texture to open.
+    * `'studio-glass-keys'`: Paired ringing modes with a focused strike; higher velocity brings out brighter overtones.
+    * `'studio-rotor-organ'`: Centered low drawbars with a moving upper horn. The rotor restarts per note, so simultaneous chord tones share its starting position.
 * **Orchestral Solo Instruments:**
     * `'orch-violin'`, `'orch-cello'`: Bowed solo strings with body-weighted harmonics, bow onset and delayed vibrato.
     * `'orch-french-horn'`: Rounded brass harmonics with a gradual brightness bloom.
@@ -652,6 +758,7 @@ These are sustained mono voice models; use `.envelope()` for note-off release. T
 Avoid loading external assets by playing procedurally rendered static one-shots:
 
 * **Drums:** `'kick-electronic'`, `'kick-lofi'`, `'snare-electronic'`, `'tom-electronic'`, `'rimshot'`, `'hihat-closed'`, `'hihat-open'`, `'hihat-pedal'`, `'cymbal-ride'`, `'cymbal-crash'`, `'cymbal-reverse'`, `'shaker-soft'`, `'clap-vintage'`
+* **Studio Articulations:** `'studio-hat-half-open'`, `'studio-ride-bell'`, `'studio-snare-brush'`, `'studio-cross-stick'`, `'studio-tom-rack'`, `'studio-tom-floor'`
 * **Dark Percussion/FX:** `'dark-thud'` (muted kick, 0.46 seconds), `'dark-gated-snare'` (rounded gated snare, 0.22 seconds), `'dark-shadow-hat'` (damped metallic tick, 0.145 seconds), `'dark-reverse-glass'` (rising glass and noise swell, 1.2 seconds). These are generated buffers; no audio files are required.
 * **Percussion/FX:** `'water-drop'`, `'block-hollow'`, `'snare-micro'`, `'cowbell-808'`, `'perc-stutter'`, `'impact-deep'`, `'break-snare-ghost'`, `'glitch-data-burst'`, `'sub-boom'`, `'chip-kick-laser'`, `'chip-snare-burst'`, `'gravitational-ripple'`
 * **Acoustic/Physical:** `'kick-acoustic'`, `'snare-acoustic'`, `'tambourine'`, `'conga'`, `'bongo'`, `'kalimba-pluck'`, `'kalimba-warm'`, `'music-box'`, `'wineglass'`, `'timpani'`, `'ui-blip'`, `'pickup-chime'`, `'gong-tibetan'`, `'void-chime'`, `'ocean-swell'`, `'mossy-stone-strike'`
@@ -668,9 +775,9 @@ const celesta = Track('celesta')
 
 Sample gates and releases still determine how much of each tail plays. Transposing a buffer also changes its duration and spectral shape; these single-root instruments are best suited to moderate transpositions.
 
-Every noise-based procedural sample renders deterministically: seed `0` (the default) always produces the same canonical buffer, so a given sample sounds identical across sessions and machines. Use `Motif.sampleSeed(n)` to explore variations:
+Noise-based procedural samples use deterministic seeds. At a fixed sample rate and implementation, seed `0` (the default) produces a repeatable canonical buffer. Changing sample rate changes the buffer frames; byte identity across different audio implementations is not guaranteed. Use `Motif.sampleSeed(n)` to explore variations:
 
-* `Motif.sampleSeed(42)` — sets an explicit seed. Same seed always re-renders byte-identical audio.
+* `Motif.sampleSeed(42)` — sets an explicit seed. Re-rendering with that seed, sample rate and implementation reproduces the same procedural buffer.
 * `Motif.sampleSeed()` — no argument picks a random 32-bit seed, applies it, and returns it so you can log or replay that exact variation later.
 * Re-seeding mid-session invalidates already-rendered buffers — the next time each procedural sample plays, it re-renders under the new seed. Real-time synths (`'noise-white'`, `'crackle'`, etc.) are unaffected; only offline one-shot buffers are seeded.
 
@@ -718,8 +825,8 @@ await Motif.loadSamples('https://api.domain.com/packs/drums.json');
 
 ## Automated song lint
 
-Run `bun run_song.js` to lint every `game/*.js` song, or pass song paths and directories: `bun run_song.js game examples/song.js`. The command isolates each song in a fresh process, continues after failed songs, reports song and track coverage, and exits nonzero for confirmed setup, scheduling, registry, pitch, playback, or missing non-rest note-attempt errors. An empty selection fails. Each song has a two-minute execution limit.
+Run `node run_song.js` to lint every `game/*.js` song, or pass song paths and directories: `node run_song.js game examples/song.js`. The command isolates each song in a fresh process, continues after failed songs, reports song and track coverage, and exits nonzero for confirmed setup, scheduling, registry, pitch, playback, or missing non-rest note-attempt errors. An empty selection fails. Each song has a two-minute execution limit.
 
 The runner executes real DSL methods against mock Web Audio and checks the executed paths; comments, strings, ordinary array operations, and local helpers are not treated as DSL calls. Unknown methods fail during execution. It checks source registries, duplicate Track construction, scale roots/names, and inline Track construction in sidechain arguments. Pattern lengths that may suggest missing `.stepLength()` and very low sample pitches are warnings because their intent is ambiguous. External sample paths still require successful loading.
 
-Scheduled steps include rests; non-rest note attempts are reported separately, excluding ties and parameter events. These checks do not prove audible output or DSP correctness. Run `bun test_motif.js` for good/broken lint fixtures, batch failure behavior, and isolation regression checks.
+Scheduled steps include rests; non-rest note attempts are reported separately, excluding ties and parameter events. These checks do not prove audible output or DSP correctness. Run `node test_motif.js` for good/broken lint fixtures, batch failure behavior, and isolation regression checks.

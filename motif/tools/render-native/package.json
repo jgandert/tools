@@ -1,0 +1,8 @@
+{
+  "name": "motif-render-native",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "scripts": { "test": "node --test *.test.mjs" },
+  "dependencies": { "node-web-audio-api": "2.3.0" }
+}

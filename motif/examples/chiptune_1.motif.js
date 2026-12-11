@@ -1,8 +1,12 @@
+// Title: Chiptune 1
+Motif.beatsPerBar = 4;
+Motif.swing(0);
+Motif.sampleSeed(0);
 Motif.setTempo(135);
 
 Motif.master({
     gain: 0.5,
-    limiter: true,
+    limiter: { ceiling: -1, release: 0.1 },
     eq: { low: 2.0, mid: 0.0, high: 1.5 },
 });
 

@@ -2,10 +2,11 @@ import { Motif, Bus } from "../motif.js";
 import {
     trackRegistry,
     applyParamModulation,
+    connectParamModulation,
     disconnectParamModulation,
     disposeModulationBindings,
     safeDisconnect,
-    reconnectNodes,
+    safeStop,
     CONSTANTS,
     notifySourceReadinessChange,
 } from "./helpers.js";
@@ -14,10 +15,146 @@ import { ensureSynthWorklet } from "./TrackVoiceManager.js";
 
 let _feedbackWarned = false;
 
-// Wet-mix level for the internal feedback-delay send created by Track.delay().
-// Kept below unity so the (undelayed) dry copy passing through the send bus
-// doesn't overpower the original signal.
+// Linear level of the first echo, relative to the pre-fader signal.
 const DELAY_SEND_AMOUNT = 0.5;
+// Web Audio's nominal high-pass resonance limit is 20 * log10(maximum single-precision float).
+const HIGHPASS_Q_LIMIT_DB = 770.63678;
+
+function highpassSignalSource(value) {
+    // A Signal adapter may expose an LFOSignal, which has its own output.
+    // Bind the physical node so aliases share an edge and a rejected connect
+    // cannot zero the cutoff through LFOSignal.connect().
+    const visited = new Set();
+    let source = value;
+    while (typeof source?.output?.connect === "function" && source.output !== source) {
+        if (visited.has(source)) throw new TypeError("highpass.cutoff contains a circular Signal output.");
+        visited.add(source);
+        source = source.output;
+    }
+    if (typeof source?.connect !== "function" || typeof source.disconnect !== "function") {
+        throw new TypeError("highpass.cutoff expects a frequency in Hz or a Signal.");
+    }
+    return source;
+}
+
+function handoverWeightAt(points, time) {
+    if (!points) return 1;
+    let left = points[0];
+    for (let i = 1; i < points.length; i++) {
+        const right = points[i];
+        if (time < right.time) {
+            const progress = (time - left.time) / (right.time - left.time);
+            return left.weight + (right.weight - left.weight) * progress;
+        }
+        left = right;
+    }
+    return left.weight;
+}
+
+function applyHandoverLevel(node, amount, points, now) {
+    const gain = node.gain;
+    gain.cancelScheduledValues?.(now);
+    gain.setValueAtTime(amount * handoverWeightAt(points, now), now);
+    if (amount === 0) return;
+    for (const point of points || []) {
+        if (point.time > now) gain.linearRampToValueAtTime(amount * point.weight, point.time);
+    }
+}
+
+function handoverLevels(oldTrack, newTrack, now, end) {
+    const previous = oldTrack._handoverFade;
+    const held = handoverWeightAt(previous, now);
+    const outgoing = end > now
+        ? [{ time: now, weight: held }, { time: end, weight: 0 }]
+        : [{ time: now, weight: 0 }];
+
+    // Older retiring generations keep their original ramps and deadlines.
+    // Divide the predecessor's remaining share between it and the newcomer.
+    const points = (previous || []).filter(point => point.time > now);
+    if (end > now && !points.some(point => point.time === end)) {
+        points.push({ time: end, weight: handoverWeightAt(previous, end) });
+        points.sort((a, b) => a.time - b.time);
+    }
+    const incoming = [{ time: now, weight: end > now ? 0 : held }];
+    for (const { time, weight } of points) {
+        incoming.push({ time, weight: weight - handoverWeightAt(outgoing, time) });
+    }
+    newTrack._setHandoverFade(incoming, now);
+    newTrack._rightTrack?._setHandoverFade(incoming, now);
+    oldTrack._setHandoverFade(outgoing, now);
+    oldTrack._rightTrack?._setHandoverFade(outgoing, now);
+}
+
+function duckGainAt(hit, time) {
+    if (!hit || time >= hit.time + hit.attack + hit.release) return 1;
+    const elapsed = time - hit.time;
+    if (elapsed < hit.attack) return hit.start * (hit.floor / hit.start) ** (elapsed / hit.attack);
+    return hit.floor ** (1 - (elapsed - hit.attack) / hit.release);
+}
+
+function scheduleDuck(track, ctx, eventTime, attack, release, targetGain) {
+    if (!Number.isFinite(eventTime) || !track._duckHits || targetGain === 1) return;
+    const now = ctx.currentTime;
+    const time = Math.max(now, eventTime);
+    const hits = track._duckHits;
+    // Keep the last envelope that can affect now, plus scheduler lookahead.
+    let expired = 0;
+    while (expired < hits.length) {
+        const hit = hits[expired];
+        const next = hits[expired + 1];
+        if ((!next || next.time >= now) && hit.time + hit.attack + hit.release >= now) break;
+        expired++;
+    }
+    if (expired) hits.splice(0, expired);
+    // The usual scheduler order appends in constant time. An earlier source
+    // in the same lookahead window only revisits the affected suffix.
+    let index = hits.length;
+    while (index > 0 && hits[index - 1].time >= time) index--;
+    const existing = hits[index];
+    if (existing?.time === time) {
+        // A chord can emit several onsets at the same instant. Combining
+        // coincident sources this way is independent of submission order.
+        if (existing.target <= targetGain && existing.attack <= attack && existing.release >= release) return;
+        existing.target = Math.min(existing.target, targetGain);
+        existing.attack = Math.min(existing.attack, attack);
+        existing.release = Math.max(existing.release, release);
+    } else {
+        hits.splice(index, 0, { time, attack, release, target: targetGain });
+    }
+
+    const gain = track.duckGainNode.gain;
+    const previous = hits[index - 1];
+    let held = duckGainAt(previous, time);
+    if (typeof gain.cancelAndHoldAtTime === "function") {
+        gain.cancelAndHoldAtTime(time);
+    } else {
+        gain.cancelScheduledValues(time);
+        // Cancelling the endpoint of a future ramp also removes its slope
+        // before time. Restore the portion that should already be audible.
+        if (previous && time <= previous.time + previous.attack + previous.release) {
+            // A zero release jumps to unity at the attack endpoint. Rebuild
+            // the part to its left before installing that jump and the new hit.
+            const instantRelease = previous.release === 0 && time === previous.time + previous.attack;
+            gain.exponentialRampToValueAtTime(instantRelease ? previous.floor : held, time);
+        }
+    }
+    gain.setValueAtTime(held, time);
+    for (let i = index; i < hits.length; i++) {
+        const hit = hits[i], next = hits[i + 1]?.time ?? Infinity;
+        hit.start = held;
+        hit.floor = Math.min(held, hit.target);
+        const bottom = hit.time + hit.attack;
+        const end = bottom + hit.release;
+        if (i !== index) gain.setValueAtTime(held, hit.time);
+        if (hit.attack === 0) gain.setValueAtTime(hit.floor, hit.time);
+        else gain.exponentialRampToValueAtTime(next < bottom ? duckGainAt(hit, next) : hit.floor, Math.min(next, bottom));
+        if (next > bottom) {
+            if (hit.release === 0) gain.setValueAtTime(1, bottom);
+            else gain.exponentialRampToValueAtTime(next < end ? duckGainAt(hit, next) : 1, Math.min(next, end));
+        }
+        held = duckGainAt(hit, next);
+    }
+}
 
 /**
  * Registry of dynamic parameter initializers and resolvers for dynamic target modulation.
@@ -145,11 +282,13 @@ export const TrackAudioChain = {
      */
     _initAudioChain() {
         this._isMuted = false;
-        this._preMuteGain = 1.0;
         this.trackInputNode = null;
+        this.highpassNode = null;
         this.muteGainNode = null;
         this.preFaderNode = null;
-        this._sends = new Map();
+        this._sends = new Map(); // Bus id to its native gain node.
+        // Keep the destination and user amount independent of the scheduled fade.
+        this._sendRoutes = new Map();
         this._modulators = new Map();
         this.duckGainNode = null;
         this._sidechainListeners = [];
@@ -175,29 +314,19 @@ export const TrackAudioChain = {
         const nodes = [
             this.trackInputNode,
             this.filterNode,
+            this.highpassNode,
             this.distortionNode,
             this.pannerNode,
             this.eqLowNode,
             this.eqMidNode,
             this.eqHighNode,
             this.compressorNode,
-            this.preFaderNode,
-            this.volumeNode,
-            this.duckGainNode,
-            this.muteGainNode,
         ];
 
         const destination = this._outputNode || Motif.masterGain;
-        this._currentDestination = destination;
-
         const mergerIndex = (this._mergerIndex !== null && this._mergerIndex !== undefined) ? this._mergerIndex : 0;
-        reconnectNodes(nodes, destination, 0, mergerIndex);
-
-        if (this._sends && this.preFaderNode) {
-            for (const sendGainNode of this._sends.values()) {
-                this.preFaderNode.connect(sendGainNode);
-            }
-        }
+        this._connectEffectChain(nodes,
+            [this.preFaderNode, this.volumeNode, this.duckGainNode, this.muteGainNode], destination, 0, mergerIndex);
     },
 
     /**
@@ -207,72 +336,95 @@ export const TrackAudioChain = {
      * @private
      */
     _crossfadeOut(newTrack, duration = 1.0) {
-        if (!this.muteGainNode || !Motif.ctx) return;
+        if (!this.muteGainNode || !Motif.ctx) {
+            // No audio graph to fade. The live compiler still reads this
+            // declaration's scheduling origin immediately after replacement.
+            this._disposed = true;
+            return;
+        }
 
         const ctx = Motif.ctx;
         const now = ctx.currentTime;
-        const dest = this._currentDestination || Motif.masterGain;
-
+        const end = now + duration;
         newTrack._initAudio();
-        newTrack.muteGainNode.gain.setValueAtTime(0, now);
-        newTrack.muteGainNode.gain.linearRampToValueAtTime(newTrack._isMuted ? 0 : 1, now + duration);
+        handoverLevels(this, newTrack, now, end);
 
-        const currentGain = this.muteGainNode.gain.value;
-        this.muteGainNode.gain.cancelScheduledValues(now);
-        this.muteGainNode.gain.setValueAtTime(currentGain, now);
-        this.muteGainNode.gain.linearRampToValueAtTime(0, now + duration);
+        const retiring = this._retiringTracks || new Set();
+        this._retiringTracks = null;
+        newTrack._retiringTracks = retiring;
+        retiring.add(this);
+        this._retireAt = end;
+        if (this._rightTrack) this._rightTrack._retireAt = end;
 
-        const internalNodes = [
-            "trackInputNode", "preFaderNode", "muteGainNode",
-            "filterNode", "pannerNode", "volumeNode",
-            "eqLowNode", "eqMidNode", "eqHighNode",
-            "compressorNode", "distortionNode",
-            "duckGainNode", "_mergerNode", "_gainSignalGate",
-        ];
-
-        const disconnectInternalNodes = (track) => {
-            track._clearGainSignal();
-            disposeModulationBindings(track);
-            for (const prop of internalNodes) {
-                if (track[prop]) safeDisconnect(track[prop]);
+        // A scheduled source reaches its deadline only when the audio clock
+        // advances. Scheduling-only hosts without ended events use their timer.
+        const clock = ctx.createConstantSource?.() || ctx.createBufferSource?.();
+        let timer;
+        this._cancelRetirement = () => {
+            this._cancelRetirement = null;
+            retiring.delete(this);
+            if (clock) {
+                clock.onended = null;
+                safeStop(clock);
+                safeDisconnect(clock);
             }
+            clearTimeout(timer);
         };
+        if (clock && typeof clock.stop === "function" && "onended" in clock) {
+            clock.onended = () => this._dispose();
+            clock.start(now);
+            clock.stop(end);
+        } else {
+            timer = setTimeout(() => this._dispose(), duration * 1000);
+        }
+    },
 
-        const stopTrack = (track) => {
-            if (typeof track._stopAllVoices === "function") {
-                track._stopAllVoices();
-            } else if (typeof track._resetScheduling === "function") {
-                track._resetScheduling();
+    _setHandoverFade(points, now) {
+        this._handoverFade = points;
+        if (this.muteGainNode) applyHandoverLevel(this.muteGainNode, this._isMuted ? 0 : 1, points, now);
+        for (const [id, node] of this._sends) {
+            applyHandoverLevel(node, this._sendRoutes.get(id).amount, points, now);
+        }
+    },
+
+    // A hard transport stop can release superseded instances immediately.
+    // The retained declaration starts its next run at its configured levels.
+    _finishHandover() {
+        if (!this._retiringTracks?.size) return;
+        for (const track of this._retiringTracks) track._dispose();
+        this._retiringTracks = null;
+        const now = Motif.ctx.currentTime;
+        this._setHandoverFade(null, now);
+        this._rightTrack?._setHandoverFade(null, now);
+    },
+
+    _dispose() {
+        if (this._disposed) return;
+        Motif._captureSpatialInput?.(this);
+        this._disposed = true;
+        this._retireAt = null;
+        this._cancelRetirement?.();
+        for (const track of this._retiringTracks || []) track._dispose();
+        this._retiringTracks = null;
+        if (this._rightTrack) {
+            this._rightTrack._dispose();
+            if (trackRegistry.get(this._rightTrack.id) === this._rightTrack) {
+                trackRegistry.delete(this._rightTrack.id);
+                notifySourceReadinessChange();
             }
-        };
-
-        const oldMuteGain = this.muteGainNode;
-        const rightTrack = this._rightTrack;
-        setTimeout(() => {
-            safeDisconnect(oldMuteGain, dest);
-            stopTrack(this);
-            disconnectInternalNodes(this);
-
-            if (this._sends) {
-                for (const sendGainNode of this._sends.values()) {
-                    safeDisconnect(sendGainNode);
-                }
-            }
-
-            if (rightTrack) {
-                stopTrack(rightTrack);
-                disconnectInternalNodes(rightTrack);
-                if (rightTrack._sends) {
-                    for (const sendGainNode of rightTrack._sends.values()) {
-                        safeDisconnect(sendGainNode);
-                    }
-                }
-                if (trackRegistry.get(rightTrack.id) === rightTrack) {
-                    trackRegistry.delete(rightTrack.id);
-                    notifySourceReadinessChange();
-                }
-            }
-        }, duration * 1000);
+        }
+        this._stopAllVoices();
+        this._clearGainSignal();
+        this._disposeSpatialEffects();
+        this._disposeSidechains();
+        disposeModulationBindings(this);
+        for (const id of this._sends.keys()) this._disconnectSend(id);
+        this._delayBus?._releaseDelayOwner(this);
+        this._handoverFade = null;
+        for (const node of [this.trackInputNode, this.preFaderNode, this.muteGainNode,
+            this.filterNode, this.highpassNode, this.pannerNode, this.volumeNode, this.eqLowNode,
+            this.eqMidNode, this.eqHighNode, this.compressorNode, this.distortionNode,
+            this.duckGainNode, this._mergerNode]) safeDisconnect(node);
     },
 
     /**
@@ -291,9 +443,55 @@ export const TrackAudioChain = {
         this.preFaderNode.gain.setValueAtTime(1.0, ctx.currentTime);
 
         this.muteGainNode = ctx.createGain();
-        this.muteGainNode.gain.setValueAtTime(this._isMuted ? 0 : 1.0, ctx.currentTime);
+        applyHandoverLevel(this.muteGainNode, this._isMuted ? 0 : 1, this._handoverFade, ctx.currentTime);
 
         this._rebuildSignalChain();
+    },
+
+    /** A second biquad in the track path, immediately after the configurable filter. */
+    highpass(options = {}) {
+        // A scheduled edit can outlive its declaration after a live recompile.
+        if (this._disposed) return this;
+        this._initAudio();
+        if (!options || typeof options !== "object" || Array.isArray(options)) {
+            throw new TypeError("highpass expects an options object.");
+        }
+        for (const key of Object.keys(options)) {
+            if (key !== "cutoff" && key !== "resonance") throw new TypeError(`Unknown highpass option '${key}'.`);
+        }
+        const ctx = Motif.ctx;
+        const { cutoff, resonance } = options;
+        let signal;
+        if (typeof cutoff === "number") {
+            if (!Number.isFinite(cutoff) || cutoff < 0 || cutoff > ctx.sampleRate / 2) {
+                throw new RangeError(`highpass.cutoff must be between 0 and ${ctx.sampleRate / 2} Hz.`);
+            }
+        } else if (cutoff !== undefined) {
+            signal = highpassSignalSource(cutoff);
+        }
+        if (resonance !== undefined && (!Number.isFinite(resonance) || Math.abs(resonance) > HIGHPASS_Q_LIMIT_DB)) {
+            throw new RangeError(`highpass.resonance must be between ${-HIGHPASS_Q_LIMIT_DB} and ${HIGHPASS_Q_LIMIT_DB} dB.`);
+        }
+
+        const node = this.highpassNode || ctx.createBiquadFilter();
+        const now = ctx.currentTime;
+        if (!this.highpassNode) node.type = "highpass";
+        if (signal) {
+            // A cutoff Signal supplies absolute Hz. Commit its physical edge
+            // before zeroing the base, including when a live scalar is in use.
+            connectParamModulation(this, "_highpassCutoffModulator", signal, node.frequency);
+            node.frequency.setValueAtTime(0, now);
+        } else if (cutoff !== undefined || !this.highpassNode) {
+            applyParamModulation(this, node.frequency, cutoff ?? CONSTANTS.FILTER.DEFAULT_CUTOFF, "_highpassCutoffModulator");
+        }
+        if (resonance !== undefined || !this.highpassNode) {
+            node.Q.setValueAtTime(resonance ?? CONSTANTS.FILTER.DEFAULT_Q, now);
+        }
+        if (!this.highpassNode) {
+            this.highpassNode = node;
+            this._rebuildSignalChain();
+        }
+        return this;
     },
 
     _applyGainLevel() {
@@ -377,6 +575,7 @@ export const TrackAudioChain = {
             }
         }
 
+        if (targetLevel === 0 && this._gainLevel !== 0 && this.trackInputNode) Motif._captureSpatialInput?.(this);
         this._gainLevel = targetLevel;
 
         // Track gain owns level changes for both active and future voices.
@@ -420,6 +619,7 @@ export const TrackAudioChain = {
         }
 
         this._rightTrack._splitParent = this;
+        this._rightTrack._handoverFade = this._handoverFade;
         this._rightTrack._monoChannel = 1; // Right
         this._rightTrack._mergerIndex = 1;
         this._rightTrack._outputNode = this._mergerNode;
@@ -468,29 +668,50 @@ export const TrackAudioChain = {
             busInstance = bus;
         }
 
-        if (!busInstance) {
+        if (!busInstance?.input) {
             throw new Error("Invalid bus passed to send().");
         }
-
         const key = busInstance.id;
-        let sendGainNode = this._sends.get(key);
-
-        if (!sendGainNode) {
-            sendGainNode = ctx.createGain();
-            this._sends.set(key, sendGainNode);
-
-            // Connect pre-fader signal to sendGainNode
-            this.preFaderNode.connect(sendGainNode);
-
-            // Connect sendGainNode to bus input
-            sendGainNode.connect(busInstance.input);
+        const input = busInstance.input;
+        const level = typeof amount === "number" ? amount : 1;
+        if (!Number.isFinite(level)) throw new TypeError("send amount must be finite.");
+        const route = this._sendRoutes.get(key);
+        const sameInput = route?.bus === busInstance && route.input === input;
+        const node = sameInput ? this._sends.get(key) : ctx.createGain();
+        if (route && route.amount !== 0 && (level === 0 || !sameInput)) Motif._captureSpatialInput?.(this);
+        applyHandoverLevel(node, level, this._handoverFade, ctx.currentTime);
+        if (sameInput) {
+            if (route.amount === 0 && level !== 0) route.activeSince = ctx.currentTime;
+            route.amount = level;
+            return this;
         }
 
-        // Set amount
-        const gainVal = typeof amount === "number" ? amount : 1.0;
-        sendGainNode.gain.setValueAtTime(gainVal, ctx.currentTime);
-
+        // Establish the new edge before relinquishing the old one. A destination
+        // from a different AudioContext can reject a connection.
+        node.connect(input);
+        try {
+            this.preFaderNode.connect(node);
+        } catch (error) {
+            safeDisconnect(node, input);
+            throw error;
+        }
+        this._disconnectSend(key, busInstance);
+        this._sends.set(key, node);
+        this._sendRoutes.set(key, { bus: busInstance, input, amount: level, activeSince: ctx.currentTime });
+        busInstance._senders?.add(this);
         return this;
+    },
+
+    _disconnectSend(key, nextBus) {
+        const route = this._sendRoutes.get(key);
+        if (!route) return;
+        const node = this._sends.get(key);
+        safeDisconnect(this.preFaderNode, node);
+        safeDisconnect(node, route.input);
+        this._sends.delete(key);
+        this._sendRoutes.delete(key);
+        route.bus._senders?.delete(this);
+        if (this._delayBus === route.bus && route.bus !== nextBus) route.bus._releaseDelayOwner(this);
     },
 
     /**
@@ -563,10 +784,17 @@ export const TrackAudioChain = {
      * @param {Object} [options] - Ducking attack and release parameters.
      * @param {number} [options.attack=0.005] - Sidechain envelope attack in seconds.
      * @param {number} [options.release=0.2] - Sidechain envelope release in seconds.
+     * @param {number} [options.depthDb=80] - Positive gain reduction in decibels (0..96).
      * @returns {TrackAudioChain} this
      */
-    sidechain(target, { attack = 0.005, release = 0.2 } = {}) {
+    sidechain(target, { attack = 0.005, release = 0.2, depthDb = 80 } = {}) {
         const ctx = Motif.ctx;
+        if (!Number.isFinite(attack) || attack < 0 || !Number.isFinite(release) || release < 0) {
+            throw new RangeError("sidechain attack and release must be finite, nonnegative seconds.");
+        }
+        if (!Number.isFinite(depthDb) || depthDb < 0 || depthDb > 96) {
+            throw new RangeError("sidechain.depthDb must be between 0 and 96.");
+        }
 
         if (!this.duckGainNode) {
             this.duckGainNode = ctx.createGain();
@@ -574,18 +802,9 @@ export const TrackAudioChain = {
             this._rebuildSignalChain();
         }
 
-        const duckGain = this.duckGainNode.gain;
-        const listener = (eventTime) => {
-            const t = eventTime;
-            if (typeof duckGain.cancelAndHoldAtTime === "function") {
-                duckGain.cancelAndHoldAtTime(t);
-            } else {
-                duckGain.cancelScheduledValues(t);
-            }
-            duckGain.setValueAtTime(1, t);
-            duckGain.exponentialRampToValueAtTime(0.0001, t + attack);
-            duckGain.exponentialRampToValueAtTime(1, t + attack + release);
-        };
+        this._duckHits ??= [];
+        const targetGain = 10 ** (-depthDb / 20);
+        const listener = time => scheduleDuck(this, ctx, time, attack, release, targetGain);
 
         let targetTrack = target;
         if (typeof target === "string") {
@@ -608,9 +827,39 @@ export const TrackAudioChain = {
             targetTrack._sidechainListeners.push(listener);
         }
 
-        this._sidechainConnections.push({ target: targetTrack || target, listener });
+        const source = targetTrack && trackRegistry.get(targetTrack.id) === targetTrack ? targetTrack.id : target;
+        this._sidechainConnections.push({ target: source, listener });
 
         return this;
+    },
+
+    _resetDucking() {
+        if (!this._duckHits) return;
+        this._duckHits.length = 0;
+        const gain = this.duckGainNode.gain;
+        const now = this.duckGainNode.context?.currentTime ?? Motif.ctx?.currentTime ?? 0;
+        if (typeof gain.cancelAndHoldAtTime === "function") gain.cancelAndHoldAtTime(now);
+        else gain.cancelScheduledValues?.(now);
+        gain.setValueAtTime(1, now);
+    },
+
+    _disposeSidechains() {
+        this._duckHits = null;
+        for (const { target, listener } of this._sidechainConnections) {
+            const id = typeof target === "string" ? target : target?.id;
+            const source = typeof target === "string" ? trackRegistry.get(id) : target;
+            const listeners = source?._sidechainListeners;
+            const index = listeners?.indexOf(listener) ?? -1;
+            if (index >= 0) listeners.splice(index, 1);
+            const pending = globalThis._pendingSidechains?.get(id);
+            const pendingIndex = pending?.indexOf(listener) ?? -1;
+            if (pendingIndex >= 0) {
+                pending.splice(pendingIndex, 1);
+                if (!pending.length) globalThis._pendingSidechains.delete(id);
+            }
+        }
+        this._sidechainConnections.length = 0;
+        this._sidechainListeners.length = 0;
     },
 
     /**
@@ -631,47 +880,26 @@ export const TrackAudioChain = {
     /**
      * Sugar for a feedback-delay (echo) effect. Lazily creates an internal,
      * per-track Bus (`<id>__delay`) carrying a feedback loop, then routes this
-     * track into it via a send. Repeated calls reuse the same bus; omitted time
-     * preserves its current delay while an explicit time updates it.
+     * track into it via a send. Repeated calls preserve omitted settings.
      * @param {Object} [options] - Delay options.
      * @param {number|string} [options.time] - Delay time (seconds, or a musical duration string like "3/16"); initially defaults to "3/16".
-     * @param {number} [options.feedback=0.3] - Feedback amount (0..0.95); higher = longer tail.
+     * @param {number} [options.feedback] - Feedback amount (0..0.95), initially 0.3.
+     * @param {number} [options.wet] - Pre-fader first echo level (0..1), initially 0.5.
      * @returns {TrackAudioChain} this
      */
-    delay({ time, feedback = 0.3 } = {}) {
+    delay({ time, feedback, wet } = {}) {
         this._initAudio();
-
-        let amount = typeof feedback === "number" ? feedback : 0.3;
-        if (!Number.isFinite(amount)) amount = 0.3;
-        amount = Math.min(Math.max(amount, 0), 0.95);
-
-        const delayBusId = `${this.id}__delay`;
-        const liveBus = Bus(delayBusId);
-        const requestedTime = time === undefined && !liveBus.feedbackDelayNode ? "3/16" : time;
-
-        // A live-coder hot reload may have pruned+disposed the previous internal
-        // delay bus and replaced it with a fresh registry entry. If our stored
-        // reference is stale, drop the orphaned send (still wired to the disposed
-        // bus input) so we re-route to the live bus instead of a dead one.
-        if (this._delayBus && this._delayBus !== liveBus) {
-            const staleSend = this._sends.get(delayBusId);
-            if (staleSend) {
-                safeDisconnect(staleSend);
-                this._sends.delete(delayBusId);
-            }
+        if (wet !== undefined && (!Number.isFinite(wet) || wet < 0 || wet > 1)) {
+            throw new RangeError("delay.wet must be between 0 and 1.");
         }
-
-        this._delayBus = liveBus;
-
-        // Mark the bus as this track's internal delay bus so Bus.pruneExcept keeps
-        // it alive while the owner track survives a hot reload, and disposeTrack
-        // tears it down when the owner track is pruned.
-        this._delayBus._isInternalDelayBus = true;
-        this._delayBus._ownerTrackId = this.id;
-
-        this._delayBus.feedback({ amount, time: requestedTime });
-
-        this.send(this._delayBus, DELAY_SEND_AMOUNT);
+        let amount;
+        if (feedback !== undefined) amount = Number.isFinite(feedback) ? Math.min(Math.max(feedback, 0), 0.95) : 0.3;
+        const bus = Bus._forTrackDelay(this.id, time, amount);
+        const level = wet ?? this._delayWet ?? DELAY_SEND_AMOUNT;
+        this.send(bus, level);
+        this._delayWet = level;
+        this._delayBus = bus;
+        bus._delayOwners.add(this);
         return this;
     },
 
@@ -691,7 +919,7 @@ export const TrackAudioChain = {
     },
 
     /**
-     * Mutes or unmutes the track by ramping the output gain.
+     * Mutes or unmutes the dry output at its current handover weight.
      * @param {boolean} [state] - Desired mute state. Toggles current state if omitted.
      * @returns {TrackAudioChain} this
      */
@@ -699,17 +927,9 @@ export const TrackAudioChain = {
         const ctx = Motif.ctx;
         const shouldMute = typeof state === "boolean" ? state : !this._isMuted;
 
-        if (shouldMute) {
-            if (!this._isMuted) {
-                this._preMuteGain = this.muteGainNode.gain.value;
-                this.muteGainNode.gain.setValueAtTime(0, ctx.currentTime);
-                this._isMuted = true;
-            }
-        } else {
-            if (this._isMuted) {
-                this.muteGainNode.gain.setValueAtTime(this._preMuteGain, ctx.currentTime);
-                this._isMuted = false;
-            }
+        if (this._isMuted !== shouldMute) {
+            this._isMuted = shouldMute;
+            applyHandoverLevel(this.muteGainNode, shouldMute ? 0 : 1, this._handoverFade, ctx.currentTime);
         }
         return this;
     },

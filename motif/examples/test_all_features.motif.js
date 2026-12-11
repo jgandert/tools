@@ -1,3 +1,4 @@
+// Title: Motif Feature Demonstration
 // ============================================
 // Comprehensive Motif.js Test Suite & Showcase
 // ============================================
@@ -158,6 +159,8 @@ const runTest = async (id, name, callback) => {
     cleanup();
 
     // Restore basic defaults
+    Motif.beatsPerBar = 4;
+    Motif.sampleSeed(0);
     Motif.setTempo(120);
     Motif.swing(0);
     Motif.master({
@@ -271,7 +274,7 @@ return (async () => {
         Motif.master({
             gain: 0.85,
             compressor: { threshold: -8, knee: 15, ratio: 12, attack: 0.003, release: 0.15 },
-            limiter: true,
+            limiter: { ceiling: -1, release: 0.1 },
             eq: { low: 4.0, mid: -2.0, high: 5.0 },
         });
 

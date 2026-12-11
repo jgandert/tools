@@ -32,6 +32,17 @@ export function disconnectParamModulation(instance, prop) {
     instance[prop] = null;
 }
 
+// Connect first so a rejected destination leaves the previous binding live.
+export function connectParamModulation(instance, prop, source, target) {
+    source.connect(target);
+    const previous = instance._paramModulationBindings?.get(prop);
+    if (previous?.source === source && previous.target === target) return;
+    disconnectParamModulation(instance, prop);
+    instance[prop] = source;
+    instance._paramModulationBindings ??= new Map();
+    instance._paramModulationBindings.set(prop, { source, target });
+}
+
 export function disposeModulationBindings(instance) {
     if (instance._paramModulationBindings) {
         for (const prop of instance._paramModulationBindings.keys()) {
@@ -191,13 +202,7 @@ export function applyParamModulation(instance, param, value, modulatorPropName, 
     }
 
     if (valNode) {
-        valNode.connect(param);
-        instance[modulatorPropName] = valNode;
-        instance._paramModulationBindings ??= new Map();
-        instance._paramModulationBindings.set(modulatorPropName, {
-            source: valNode,
-            target: param,
-        });
+        connectParamModulation(instance, modulatorPropName, valNode, param);
     } else if (value && value.isRamp === true) {
         const fromVal = mapValueFn ? mapValueFn(value.from) : value.from;
         const toVal = mapValueFn ? mapValueFn(value.to) : value.to;

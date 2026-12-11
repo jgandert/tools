@@ -163,9 +163,27 @@ export class MockAudioContext {
         const osc = new MockAudioNode();
         osc.frequency = new MockAudioParam();
         osc.detune = new MockAudioParam();
+        osc.setPeriodicWave = wave => { osc.periodicWave = wave; };
         osc.start = (t) => this.log(`[Oscillator] start at ${(t ?? 0).toFixed(2)}`);
         osc.stop = (t) => this.log(`[Oscillator] stop at ${(t ?? 0).toFixed(2)}`);
         return osc;
+    }
+
+    createPeriodicWave(real, imag) {
+        return { real, imag };
+    }
+
+    createConvolver() {
+        const node = new MockAudioNode();
+        node.normalize = true;
+        node.buffer = null;
+        return node;
+    }
+
+    createChannelSplitter(numberOfOutputs = 6) {
+        const node = new MockAudioNode();
+        node.numberOfOutputs = numberOfOutputs;
+        return node;
     }
 
     createBuffer(numberOfChannels = 1, length = this.sampleRate, sampleRate = this.sampleRate) {

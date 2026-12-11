@@ -17,6 +17,10 @@ import {
 import { TrackAudioChain } from "./src/TrackAudioChain.js";
 import { TrackVoiceManager, ensureSynthWorklet } from "./src/TrackVoiceManager.js";
 import { TrackScheduler } from "./src/TrackScheduler.js";
+import { SpatialTails, compressorLookahead } from "./src/SpatialTail.js";
+import { createStudioDrums } from "./src/samples/StudioDrums.js";
+import { refinedSynths } from "./src/synths/RefinedSynths.js";
+import { studioStereoSynths } from "./src/synths/StudioStereoSynths.js";
 
 export { SimplexNoise, trackRegistry, busRegistry };
 
@@ -643,11 +647,13 @@ export function musicalDurationBeats(duration, beatsPerBar = 4) {
 
 const LOOKAHEAD_INTERVAL_MS = 25;
 const LOOKAHEAD_WINDOW_S = 0.1;
+const NATURAL_FINISH = Symbol("natural finish");
 
 export class MotifEngine {
     constructor() {
         this.ctx = null;
         this.masterGain = null;
+        this.masterOutput = null;
         this.masterLowFilter = null;
         this.masterMidFilter = null;
         this.masterHighFilter = null;
@@ -666,6 +672,7 @@ export class MotifEngine {
         this.bpmNode = null;
         this._schedQueue = [];
         this._schedInterval = null;
+        this._openingPending = false;
         this.lookaheadIntervalMs = LOOKAHEAD_INTERVAL_MS;
         this.lookaheadWindowS = LOOKAHEAD_WINDOW_S;
         this._swingAmount = 0;
@@ -677,7 +684,7 @@ export class MotifEngine {
         this._arrangementOptions = null;
         this._loopTimeout = null;
         this._debugPlaybackStart = null;
-        this._naturalCompletionDrains = new Map();
+        this._spatialTails = new SpatialTails();
         this._suspendedByEngine = false;
         this._suspendPromise = null;
         this._startGeneration = 0;
@@ -775,6 +782,11 @@ export class MotifEngine {
         this.ctx = new AudioContextClass();
         this.masterGain = this.ctx.createGain();
         this.masterGain.gain.setValueAtTime(1.0, this.ctx.currentTime);
+        // Stable post-processing tap: recorders keep the same connection when
+        // compression or limiting is switched, and capture what reaches speakers.
+        this.masterOutput = this.ctx.createGain();
+        this.masterOutput.gain.setValueAtTime(1.0, this.ctx.currentTime);
+        this.masterOutput.connect(this.ctx.destination);
 
         // Three-band EQ Filters
         this.masterLowFilter = this.ctx.createBiquadFilter();
@@ -906,9 +918,10 @@ export class MotifEngine {
 
         this._assertMasterReady();
         this._loadingSamples = [];
-        this._debugPlaybackStart = this._debugPlaybackStart !== null ? this._debugPlaybackStart : this.ctx.currentTime;
+        const fresh = this._debugPlaybackStart === null;
+        if (fresh) this._debugPlaybackStart = this.ctx.currentTime;
         this.isPlaying = true;
-        this._startScheduler();
+        this._startScheduler(fresh);
     }
 
     _hasPendingTrackSources() {
@@ -958,12 +971,14 @@ export class MotifEngine {
     /**
      * Stops the transport and resets playhead/position to zero.
      */
-    stop() {
+    stop(reason = null) {
         this._cancelPendingStart();
         this.isPlaying = false;
         this.position = 0;
         this._debugPlaybackStart = null;
-        this._naturalCompletionDrains.clear();
+        this._openingPending = false;
+        const spatialTails = this._spatialTails;
+        this._spatialTails = new SpatialTails();
         this._stopScheduler();
         this._schedQueue = [];
         this._tempoRamp = null;
@@ -976,6 +991,7 @@ export class MotifEngine {
 
         // Reset tracks' scheduling states
         for (const track of trackRegistry.values()) {
+            track._finishHandover?.();
             if (typeof track._resetScheduling === "function") {
                 track._resetScheduling();
             }
@@ -987,6 +1003,7 @@ export class MotifEngine {
                 console.warn("Failed to suspend AudioContext inside Motif.stop():", err);
             });
         }
+        if (reason !== NATURAL_FINISH) spatialTails.resetEffects(trackRegistry, busRegistry);
     }
 
     /**
@@ -1015,61 +1032,70 @@ export class MotifEngine {
         this._tick();
     }
 
-    // Offline renderers advance the same scheduler while the audio clock is suspended.
+    _captureSpatialInput(track) {
+        if (this.ctx && (this.isPlaying || this._debugPlaybackStart != null) && !this._arrangementOptions?.loop) {
+            const delay = compressorLookahead(this.ctx.sampleRate);
+            const declaration = track._retireAt == null ? track : trackRegistry.get((track._splitParent || track).id);
+            this._spatialTails.trackEnd(track, this.ctx.currentTime, this._arrangementSections, delay, declaration);
+        }
+    }
 
-    _tick() {
+    _nextSchedulerTime(time) {
+        const interval = Number(this.lookaheadIntervalMs);
+        return time + (Number.isFinite(interval) ? Math.max(0, interval) / 1000 : 0);
+    }
+
+    _scheduleTracks(tickTime) {
+        // A running timer prepares the opening one interval ahead. A manual
+        // driver that replaced it before submission opens at its own cursor.
+        const windowStart = this._openingPending && this._schedInterval !== null
+            ? this._nextSchedulerTime(tickTime) : tickTime;
+        if (this._openingPending) this._debugPlaybackStart = windowStart;
+        this._openingPending = false;
+        const horizon = windowStart + this.lookaheadWindowS;
         const wasRamping = !!this._tempoRamp;
         if (this._tempoRamp) {
-            const now = this.ctx.currentTime;
             const { startBpm, targetBpm, startTime, endTime } = this._tempoRamp;
-            if (now >= endTime) {
+            if (tickTime >= endTime) {
                 this.tempo = targetBpm;
                 this._tempoRamp = null;
-            } else if (now > startTime) {
-                const pct = (now - startTime) / (endTime - startTime);
+            } else if (tickTime > startTime) {
+                const pct = (tickTime - startTime) / (endTime - startTime);
                 this.tempo = startBpm + pct * (targetBpm - startBpm);
             }
         }
 
         if (wasRamping) this._mappedTempo = this.tempo;
-        const horizon = this.ctx.currentTime + this.lookaheadWindowS;
-        const shouldLoop = !!this._arrangementOptions?.loop;
-        const limiterLatency = this._masterLimiterEnabled && this.masterLimiter && this.ctx.sampleRate > 0
-            ? (Math.ceil(this.ctx.sampleRate * 0.005) + 128) / this.ctx.sampleRate
-            : 0;
-        const tracksWithFiniteVoices = new Set();
-
-        // Capture final audio before scheduling removes ended voices. The limiter
-        // still holds its lookahead frames after their source graphs disconnect.
-
-        if (this.isPlaying && !shouldLoop) {
-            for (const track of this._naturalCompletionDrains.keys()) {
-                if (trackRegistry.get(track.id) !== track) this._naturalCompletionDrains.delete(track);
-            }
+        // Scheduling can remove a voice on the same tick its last frames
+        // are still traveling through inserts, a return, or the master.
+        if (this.isPlaying && !this._arrangementOptions?.loop) {
             for (const track of trackRegistry.values()) {
-                if (track.id === "__temp_probe__") continue;
-                for (const pool of [track._activeVoices, track._retiredVoices]) {
-                    for (const voice of pool?.values() || []) {
-                        if (!Number.isFinite(voice.endTime)) continue;
-                        tracksWithFiniteVoices.add(track);
-                        if (voice.endTime <= this.ctx.currentTime) {
-                            const previousDrain = this._naturalCompletionDrains.get(track) ?? 0;
-                            this._naturalCompletionDrains.set(track, Math.max(previousDrain, voice.endTime + limiterLatency));
-                        }
-                    }
-                }
+                if (track.id !== "__temp_probe__") this._spatialTails.beforeCleanup(track, this.ctx.currentTime);
             }
         }
 
         // Schedule track-specific events
         for (const track of trackRegistry.values()) {
-            if (typeof track._schedule !== "function") continue;
+            if (typeof track._schedule !== "function" || track._retireAt != null) continue;
             try {
-                track._schedule(horizon);
+                track._schedule(horizon, windowStart);
             } catch (err) {
                 console.error(`[Motif] Error scheduling track "${track.id}":`, err);
             }
         }
+    }
+
+    // Offline renderers advance the same scheduler while the audio clock is suspended.
+    _tick() {
+        const now = this.ctx.currentTime;
+        const horizon = now + this.lookaheadWindowS;
+        const shouldLoop = !!this._arrangementOptions?.loop;
+        const limiterLatency = this._masterLimiterEnabled && this.masterLimiter && this.ctx.sampleRate > 0
+            ? (Math.ceil(this.ctx.sampleRate * 0.005) + 128) / this.ctx.sampleRate
+            : 0;
+        const compressorDelay = compressorLookahead(this.ctx.sampleRate);
+        const masterLatency = limiterLatency + (this._masterCompressorEnabled ? compressorDelay : 0);
+        this._scheduleTracks(now);
 
         const remaining = [];
         for (const evt of this._schedQueue) {
@@ -1091,23 +1117,19 @@ export class MotifEngine {
         if (this.isPlaying) {
             let allFinished = true;
             let hasTracks = false;
+            let hasLiveTrack = false;
             let maxStopTime = 0;
+            if (!shouldLoop) {
+                const audioEnd = this._spatialTails.deadline(trackRegistry, this.ctx.currentTime,
+                    this._arrangementSections, compressorDelay, masterLatency);
+                maxStopTime = Math.max(0, audioEnd);
+            }
 
             for (const track of trackRegistry.values()) {
-                if (track.id === "__temp_probe__") continue;
-
-                // Live edits can empty a pattern while its submitted notes still sound.
-
-                if (!shouldLoop) {
-                    maxStopTime = Math.max(maxStopTime, this._naturalCompletionDrains.get(track) ?? 0);
-                    for (const pool of [track._activeVoices, track._retiredVoices]) {
-                        for (const voice of pool?.values() || []) {
-                            if (!Number.isFinite(voice.endTime)) continue;
-                            tracksWithFiniteVoices.add(track);
-                            maxStopTime = Math.max(maxStopTime, voice.endTime + limiterLatency);
-                        }
-                    }
-                }
+                // A superseded split shadow can remain registered until its
+                // parent retires. Its audio drains, but its old score has ended.
+                if (track.id === "__temp_probe__" || track._retireAt != null) continue;
+                hasLiveTrack = true;
 
                 let boundaryTrack = track;
                 while (boundaryTrack._splitParent) boundaryTrack = boundaryTrack._splitParent;
@@ -1116,8 +1138,7 @@ export class MotifEngine {
                 // under finite activity boundaries. Imperative previews stay open.
 
                 if (!track._parsedEvents?.length) {
-                    const hasSubmittedAudio = tracksWithFiniteVoices.has(track) || this._naturalCompletionDrains.has(track);
-                    if (shouldLoop || !hasSubmittedAudio) continue;
+                    if (shouldLoop || !this._spatialTails.submitted.has(track)) continue;
                     const hasFiniteActivity = boundaryTrack._activeSegments.length > 0
                         && boundaryTrack._activeSegments.every(segment => Number.isFinite(segment.stop));
                     if (!hasFiniteActivity) continue;
@@ -1150,8 +1171,13 @@ export class MotifEngine {
             }
 
             if (allFinished && this._arrangementEndBeat !== undefined) {
-                const first = [...trackRegistry.values()].find(track => track._playbackStartTime != null);
-                const origin = first?._playbackStartTime ?? this._debugPlaybackStart ?? this.ctx.currentTime;
+                const first = [...trackRegistry.values()].find(track => track._retireAt == null && track._playbackStartTime != null);
+                // A cleared finite score can leave its last shared room ringing.
+                // Keep both its original origin and any trailing empty bars.
+                const drainedOrigin = !hasLiveTrack && !shouldLoop
+                    ? this._spatialTails.arrangementOrigins.get(this._arrangementSections) : undefined;
+                if (drainedOrigin !== undefined) hasTracks = true;
+                const origin = drainedOrigin ?? first?._playbackStartTime ?? this._debugPlaybackStart ?? this.ctx.currentTime;
                 maxStopTime = Math.max(maxStopTime, this._timeAtBeat(this._beatAtTime(origin) + this._arrangementEndBeat));
             }
 
@@ -1164,7 +1190,7 @@ export class MotifEngine {
                     console.warn("[Motif] Arrangement ended after only", elapsed.toFixed(2), "s. maxStopTime:", maxStopTime.toFixed(2), "currentTime:", this.ctx.currentTime.toFixed(2), "- check track patterns and arrangement boundaries.");
                 }
 
-                this.stop();
+                this.stop(NATURAL_FINISH);
 
                 if (typeof this.onPlaybackFinished === "function") {
                     this.onPlaybackFinished({ looped: shouldLoop });
@@ -1203,10 +1229,21 @@ export class MotifEngine {
      * Begins the setInterval-driven lookahead scheduler loop.
      * @private
      */
-    _startScheduler() {
+    _startScheduler(fresh = false) {
         if (this._schedInterval !== null) return;
         if (typeof setInterval !== "function") return;
-        this._schedInterval = setInterval(() => this.tick(), this.lookaheadIntervalMs);
+        if (fresh) {
+            this._debugPlaybackStart = this._nextSchedulerTime(this.ctx.currentTime);
+            this._openingPending = true;
+        }
+        const interval = this._schedInterval = setInterval(() => this.tick(), this.lookaheadIntervalMs);
+        if (this._openingPending) {
+            // Use the time before the first normal tick to prepare beat zero. A
+            // recorder awaiting start() can arm before any opening voice is submitted.
+            setTimeout(() => {
+                if (this._schedInterval === interval && this._openingPending) this._scheduleTracks(this.ctx.currentTime);
+            }, 0);
+        }
     }
 
     /**
@@ -1409,7 +1446,7 @@ export class MotifEngine {
             output.connect(this.masterLimiter);
             output = this.masterLimiter;
         }
-        output.connect(this.ctx.destination);
+        output.connect(this.masterOutput || this.ctx.destination);
     }
 
     /**
@@ -1512,6 +1549,7 @@ export class MotifEngine {
 
 export const Motif = new MotifEngine();
 
+import { configureChorus, configureReverb } from "./src/SpatialEffects.js";
 
 class EffectChain {
     constructor() {
@@ -1534,6 +1572,51 @@ class EffectChain {
         this._compressorRatioModulator = null;
         this._compressorAttackModulator = null;
         this._compressorReleaseModulator = null;
+        this._chorus = null;
+        this._reverb = null;
+        this._chainConnections = [];
+    }
+
+    // Replace just the serial edges this chain owns. A pre-fader node can
+    // independently feed a send or modulate an AudioParam on another track.
+    _connectEffectChain(first, last, destination, outputIndex, inputIndex) {
+        this._disconnectEffectChain();
+        const nodes = first.concat(this._chorus, this._reverb, last).filter(Boolean);
+        for (let i = 0; i < nodes.length; i++) {
+            const source = nodes[i].output || nodes[i];
+            const next = nodes[i + 1];
+            const target = next ? next.input || next : destination;
+            if (!target) continue;
+            if (!next && outputIndex !== undefined) source.connect(target, outputIndex, inputIndex);
+            else source.connect(target);
+            this._chainConnections.push([source, target]);
+        }
+    }
+
+    _disconnectEffectChain() {
+        for (const [source, target] of this._chainConnections) safeDisconnect(source, target);
+        this._chainConnections.length = 0;
+    }
+
+    _disposeSpatialEffects() {
+        this._disconnectEffectChain();
+        this._chorus?.dispose();
+        this._reverb?.dispose();
+        this._chorus = this._reverb = null;
+    }
+
+    chorus(options) {
+        const first = !this._chorus;
+        this._chorus = configureChorus(Motif.ctx, this._chorus, options);
+        if (first) this._rebuildSignalChain();
+        return this;
+    }
+
+    reverb(options) {
+        const first = !this._reverb;
+        this._reverb = configureReverb(Motif.ctx, this._reverb, options);
+        if (first) this._rebuildSignalChain();
+        return this;
     }
 
     filter(options = {}) {
@@ -1578,11 +1661,11 @@ class EffectChain {
         if (amount === 0 || amount === null || amount === undefined) {
             this.distortionNode.curve = null;
         } else {
-            const n = 44100;
+            const n = 44101;
             const curve = new Float32Array(n);
             const k = amount;
             for (let i = 0; i < n; i++) {
-                const x = (i * 2) / n - 1;
+                const x = (i * 2 - (n - 1)) / (n - 1);
                 curve[i] = ((3 + k) * x) / (Math.PI + k * Math.abs(x));
             }
             this.distortionNode.curve = curve;
@@ -1734,6 +1817,16 @@ Object.assign(TrackClass.prototype, TrackScheduler);
 const busRegistry = new Map();
 const MAX_FEEDBACK_DELAY_SECONDS = 60;
 
+function feedbackSeconds(time) {
+    if (time === undefined) return undefined;
+    const minDelay = 128 / (Motif.ctx.sampleRate || 44100);
+    const seconds = parseDurationToSeconds(time, Motif.tempo, Motif.beatsPerBar);
+    if (!Number.isFinite(seconds) || seconds < minDelay || seconds > MAX_FEEDBACK_DELAY_SECONDS) {
+        throw new RangeError(`delay time must be between ${minDelay} and ${MAX_FEEDBACK_DELAY_SECONDS} seconds.`);
+    }
+    return seconds;
+}
+
 class BusClass extends EffectChain {
     constructor(id) {
         super();
@@ -1743,7 +1836,8 @@ class BusClass extends EffectChain {
         this.feedbackGainNode = null;
         this.feedbackDelayNode = null;
         this._isInternalDelayBus = false;
-        this._ownerTrackId = null;
+        this._delayOwners = null;
+        this._senders = new Set();
 
         this._initAudio();
     }
@@ -1765,6 +1859,7 @@ class BusClass extends EffectChain {
 
         const nodes = [
             this.input,
+            this._isInternalDelayBus ? this.feedbackDelayNode : null,
             this.filterNode,
             this.distortionNode,
             this.pannerNode,
@@ -1772,11 +1867,9 @@ class BusClass extends EffectChain {
             this.eqMidNode,
             this.eqHighNode,
             this.compressorNode,
-            this.volumeNode,
-            this.output,
         ];
 
-        reconnectNodes(nodes, Motif.masterGain);
+        this._connectEffectChain(nodes, [this.volumeNode, this.output], Motif.masterGain);
 
         if (this.feedbackGainNode) {
             this.output.connect(this.feedbackGainNode);
@@ -1784,35 +1877,36 @@ class BusClass extends EffectChain {
     }
 
     feedback({ amount = 0.5, time } = {}) {
+        this._setFeedback(amount, feedbackSeconds(time), this._isInternalDelayBus);
+        return this;
+    }
+
+    _setFeedback(amount, seconds, privateDelay) {
         const ctx = Motif.ctx;
-        const sampleRate = ctx.sampleRate || 44100;
-        const minDelay = 128 / sampleRate;
-        const hasTime = time !== undefined;
-        const seconds = hasTime
-            ? parseDurationToSeconds(time, Motif.tempo, Motif.beatsPerBar)
-            : minDelay;
-
-        if (hasTime && (!Number.isFinite(seconds) || seconds < minDelay || seconds > MAX_FEEDBACK_DELAY_SECONDS)) {
-            throw new RangeError(`delay time must be between ${minDelay} and ${MAX_FEEDBACK_DELAY_SECONDS} seconds.`);
-        }
-
+        const wireLoop = !this.feedbackDelayNode || privateDelay !== this._isInternalDelayBus;
         if (!this.feedbackDelayNode) {
             this.feedbackDelayNode = ctx.createDelay(MAX_FEEDBACK_DELAY_SECONDS);
-            this.feedbackDelayNode.delayTime.setValueAtTime(seconds, ctx.currentTime);
             this.feedbackGainNode = ctx.createGain();
-            this.feedbackGainNode.gain.setValueAtTime(amount, ctx.currentTime);
-
-            this.output.connect(this.feedbackGainNode);
-            this.feedbackGainNode.connect(this.feedbackDelayNode);
-            this.feedbackDelayNode.connect(this.input);
-        } else {
-            this.feedbackGainNode.gain.setValueAtTime(amount, ctx.currentTime);
-            if (hasTime) {
-                this.feedbackDelayNode.delayTime.setValueAtTime(seconds, ctx.currentTime);
-            }
+            seconds ??= 128 / (ctx.sampleRate || 44100);
         }
+        if (amount !== undefined) this.feedbackGainNode.gain.setValueAtTime(amount, ctx.currentTime);
+        if (seconds !== undefined) this.feedbackDelayNode.delayTime.setValueAtTime(seconds, ctx.currentTime);
+        if (!wireLoop) return;
+        // A public loop can become a track's reserved private return.
+        // Detach its former delay -> input edge before inserting the delay.
+        if (privateDelay) safeDisconnect(this.feedbackDelayNode);
+        this._isInternalDelayBus = privateDelay;
+        this._rebuildSignalChain();
+        const loop = privateDelay ? [this.feedbackGainNode] : [this.feedbackGainNode, this.feedbackDelayNode];
+        reconnectNodes(loop, this.input);
+    }
 
-        return this;
+    _releaseDelayOwner(track) {
+        if (track._delayBus === this) track._delayBus = null;
+        if (!this._delayOwners?.delete(track) || this._delayOwners.size || this._disposed) return;
+        if (busRegistry.get(this.id) !== this) return;
+        busRegistry.delete(this.id);
+        disposeBus(this);
     }
 }
 
@@ -1827,49 +1921,27 @@ export function Bus(id) {
     return b;
 }
 
+Bus._forTrackDelay = function(ownerId, time, amount) {
+    const id = ownerId + "__delay";
+    const existing = busRegistry.get(id);
+    const seconds = feedbackSeconds(time === undefined && !existing?.feedbackDelayNode ? "3/16" : time);
+    const bus = existing || Bus(id);
+    if (amount === undefined && !bus._isInternalDelayBus) amount = 0.3;
+    bus._setFeedback(amount, seconds, true);
+    bus._delayOwners ??= new Set();
+    return bus;
+};
+
 function disposeBus(bus) {
+    if (bus._disposed) return;
+    bus._disposed = true;
+    for (const track of bus._senders) track._disconnectSend(bus.id);
+    bus._disposeSpatialEffects();
     safeDisconnect(bus.input);
     safeDisconnect(bus.output);
     safeDisconnect(bus.feedbackDelayNode);
     safeDisconnect(bus.feedbackGainNode);
     disposeModulationBindings(bus);
-}
-
-function disposeTrack(track) {
-    if (typeof track._stopAllVoices === "function") {
-        track._stopAllVoices();
-    }
-    if (typeof track._resetScheduling === "function") {
-        track._resetScheduling();
-    }
-    safeDisconnect(track.trackInputNode);
-    safeDisconnect(track.muteGainNode);
-    safeDisconnect(track.preFaderNode);
-    if (track._sends) {
-        for (const sendGainNode of track._sends.values()) {
-            safeDisconnect(sendGainNode);
-        }
-    }
-    track._clearGainSignal();
-    disposeModulationBindings(track);
-    const internalNodes = [
-        "filterNode", "pannerNode", "volumeNode",
-        "eqLowNode", "eqMidNode", "eqHighNode",
-        "compressorNode", "distortionNode",
-        "duckGainNode", "_mergerNode",
-    ];
-    for (const prop of internalNodes) {
-        safeDisconnect(track[prop]);
-    }
-
-    // Tear down the track's internal delay bus (Track.delay) so a pruned track
-    // never leaks its feedback loop. Safe because disposeTrack runs only on
-    // registry-present tracks, i.e. the current owner of this bus.
-    if (track._delayBus) {
-        disposeBus(track._delayBus);
-        if (track._delayBus.id) busRegistry.delete(track._delayBus.id);
-        track._delayBus = null;
-    }
 }
 
 Bus.clearRegistry = function() {
@@ -1884,10 +1956,8 @@ Bus.pruneExcept = function(activeIds) {
     for (const [id, bus] of busRegistry.entries()) {
         if (ids.has(id)) continue;
 
-        // Internal per-track delay buses (created by Track.delay, not by user
-        // code) never appear in the declared set. Keep them while their owner
-        // track survives so hot-reload echo isn't silenced.
-        if (bus._isInternalDelayBus && trackRegistry.has(bus._ownerTrackId)) continue;
+        // A retiring generation may still be the only sender to this echo.
+        if (bus._delayOwners?.size) continue;
 
         disposeBus(bus);
         busRegistry.delete(id);
@@ -1923,7 +1993,7 @@ export function Track(id) {
 
 Track.clearRegistry = function() {
     for (const track of trackRegistry.values()) {
-        disposeTrack(track);
+        track._dispose();
     }
     trackRegistry.clear();
     notifySourceReadinessChange();
@@ -1944,7 +2014,10 @@ Track.pruneExcept = function(activeIds) {
             : retainedParents.has(track);
         if (retained) continue;
 
-        disposeTrack(track);
+        // The retiring parent owns its shadow until the fade completes. Its
+        // declaration disappears from scheduling immediately on a hot reload.
+        const fadingWithParent = parent?._cancelRetirement && retainedParents.has(trackRegistry.get(parent.id));
+        if (!fadingWithParent) track._dispose();
         trackRegistry.delete(id);
     }
     notifySourceReadinessChange();
@@ -2119,6 +2192,8 @@ const effectChainMethodsToEnsure = [
     "volume",
     "eq",
     "compress",
+    "chorus",
+    "reverb",
 ];
 for (const method of effectChainMethodsToEnsure) {
     if (EffectChain.prototype[method]) {
@@ -6965,6 +7040,12 @@ const MotifSamples = (() => {
 // ==============================================================================
 // 3. REGISTRATION / INITIALIZATION
 // ==============================================================================
+
+// Keep refined one-shots in the source map as well as the live registry so
+// changing the procedural seed rebuilds the same instruments.
+Object.assign(MotifSamples, createStudioDrums(Motif, mulberry32));
+Object.assign(MotifSynths, refinedSynths);
+Object.assign(MotifSynths, studioStereoSynths);
 
 // Push live generative expressions into the Synth Engine
 Object.entries(MotifSynths).forEach(([id, dspFunction]) => {

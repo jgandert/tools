@@ -1,0 +1,9 @@
+{
+  "name": "motif-audio",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node test_motif.js && node --test --test-concurrency=1 test/*.test.mjs",
+    "lint:songs": "node run_song.js examples/chiptune_1.motif.js examples/chiptune_1_loop.motif.js examples/chiptune_2.motif.js examples/soundscape.motif.js"
+  }
+}
