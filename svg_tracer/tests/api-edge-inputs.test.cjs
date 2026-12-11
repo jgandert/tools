@@ -57,6 +57,16 @@ const invalid = [
     ['floating view with infinite channel', new Float64Array([Infinity, ...bytes.slice(1)])],
     ['BigInt view', new BigUint64Array(bytes.map(BigInt))],
 ];
+const inheritedChannel = bytes.slice();
+delete inheritedChannel[0];
+Object.setPrototypeOf(inheritedChannel, Object.create(Array.prototype, { 0: { value: bytes[0] } }));
+invalid.push(['sparse array with an inherited channel', inheritedChannel]);
+const changingInvalidChannel = bytes.slice();
+let invalidReads = 0;
+Object.defineProperty(changingInvalidChannel, '0', {
+    get() { return [256, 256, -1][invalidReads++ % 3]; },
+});
+invalid.push(['accessor changes between channel bounds checks', changingInvalidChannel]);
 for (const Type of [Uint8Array, Uint8ClampedArray, Float64Array]) {
     for (const actualLength of [4, 12]) {
         const data = new Type(actualLength).fill(18);
@@ -98,6 +108,15 @@ for (const [name, data] of invalid) {
     );
     assert.equal(progressCalls, 0, `${name}: rejected before image processing`);
 }
+const accessorChannels = bytes.slice();
+const reads = new Uint8Array(bytes.length);
+for (let index = 0; index < bytes.length; index++) {
+    Object.defineProperty(accessorChannels, index, {
+        get() { return ++reads[index] === 1 ? bytes[index] : 256; },
+    });
+}
+assert.equal(trace(accessorChannels).svg, expected, 'Tracing uses the validated channel snapshot');
+assert.deepEqual(Array.from(reads), bytes.map(() => 1), 'Each numeric-array accessor is read once');
 for (const image of [undefined, null, false, 'image', {}]) {
     let progressCalls = 0;
     assert.throws(() => tracer.trace(image, options, () => progressCalls++), /RGBA/);

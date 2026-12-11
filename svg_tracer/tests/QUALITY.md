@@ -16,23 +16,23 @@ bun tests/quality-study.js --input tests/fixtures/generated-quality-sheet.png --
 
 This runner decodes the full source, traces at a bounded working size, exports at the source dimensions, and measures premultiplied RGBA error. Its resize, codec, paint, and contour effects can be entangled; an opaque source is required for meaningful JPEG comparisons. Use authored-source studies for geometric claims. Reports are revision-specific and include the core and browser identity; compare those identifiers before interpreting changed measurements.
 
-## Current high-resolution reconstruction
+## Full-image reconstruction
 
-The recorded paired Skia diagnostic in [reconstruction-continuation-results.json](reconstruction-continuation-results.json) reports 100% straight coverage and no gaps across the six measured side interiors at 2000 working pixels. The selected D tangent jump is 0.003796780 radians, with five inferred paints and no exact or whole-chain sample fallback. This is a recorded result for the hashes in that file, not fresh verification; the side measurements cover central side interiors and do not establish corner or shade-termination quality.
+An earlier paired Skia diagnostic found that joint fitting restored straight coverage across the six measured side interiors at 2000 working pixels, with no gaps, a selected D tangent jump under 0.004 radians, and no exact or whole-chain sample fallback. The 1024-pixel Skia controls still failed. These measurements cover selected side interiors and a local join, so run the Chromium controls on the complete uncropped image to check the maintained acceptance gates. Cropping changes the background available to palette discovery.
 
-The 1024-pixel Skia polygon and D controls still fail in both compared revisions. Exact Chromium acceptance remains open, and the record contains no successful exact Chromium capture or browser acceptance result. Skia success at 2000 pixels does not establish browser behavior or resolve the 1024-pixel failures.
-
-The maintained browser diagnostics use the complete uncropped source because cropping can change palette discovery. From `svg_tracer/`, run:
+Run these commands from `svg_tracer/` to capture and replay the complete Chromium working rasters.
 
 ```sh
-node tests/run.mjs core
-node tests/capture-sharp-raster.mjs
-node tests/verify-sharp-raster.cjs .quality-work/sharp-chromium
+bun tests/capture-sharp-raster.mjs
+bun tests/verify-sharp-raster.cjs .quality-work/sharp-chromium
 bun test tests/sharp-geometric.browser.test.js
-node tests/run.mjs browser
 ```
 
-Set `CHROMIUM_EXECUTABLE_PATH` to use an installed browser consistently. The capture must provide exact 1024- and 2000-pixel working rasters before the verifier can establish the browser gates. The open acceptance task and required geometry controls are recorded in [TODO.md](../TODO.md); the older [reconstruction-results.json](reconstruction-results.json) describes the supplied revision.
+Replay checks the captured pixels independently of the browser. The browser test checks Chromium rendering and resizing. See the [README](../README.md#development-and-verification) for runtime prerequisites and the combined regression runner.
+
+The exterior measurement in [helpers/sharp-geometric.cjs](helpers/sharp-geometric.cjs) associates fitted curvature with the enclosing source ring and its ordered visits through the D window. Closed chains may choose different seams, but their window entrances and exits must have one consistent cyclic alignment. All passages used to establish that alignment receive endpoint, monotone vertex-reachability and bidirectional chord-distance checks. A nearby ring, inward notch or duplicate traversal cannot supply curve credit merely by passing through the same window. Collinear cubic commands also earn no curved length. Short straight bridges remain eligible when their joins and source support satisfy the same checks.
+
+`exteriorJoinTurnSum` sums discontinuities at actual command joins, including graph-chain joins, under the existing 0.08-radian ceiling. This detects many individually small facet turns without penalizing smooth turning within a primitive. The reverse-distance certificate uses convexity and a Lipschitz bound, with at most eight subdivisions per chord and a 0.02-pixel allowance reserved for flattening. Inconclusive certification fails the gate. Ordered vertex reachability is a necessary correspondence check, not a full continuous Fréchet-distance proof; finite bisection may conservatively reject an exact boundary contact. The focused tests include unrelated and partial decoys, notch swaps, independent seams, winding reversal, balanced passage changes, retracing and a supported tangent-connected line. These are local geometric controls, not whole-artwork reconstruction claims.
 
 ## Polygon and junction evidence
 

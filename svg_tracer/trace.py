@@ -6,8 +6,10 @@ import csv
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 
@@ -33,8 +35,8 @@ def number_in_range(kind, minimum, maximum):
 
 def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("input", type=Path, help="Raster file or directory of raster files")
-    parser.add_argument("-o", "--output", type=Path, help="SVG filename for a file, or output directory for a directory; default: beside each input")
+    parser.add_argument("input", help="Raster file or directory of raster files")
+    parser.add_argument("-o", "--output", help="SVG filename for a file, or output directory for a directory; default: beside each input")
     parser.add_argument("-r", "--recursive", action="store_true", help="Include subdirectories, preserving their layout")
     parser.add_argument("--overwrite", action="store_true", help="Replace existing SVGs after successful tracing")
     parser.add_argument("--colors", type=number_in_range(int, 0, 64), help="Paint count including background; 0 means Auto")
@@ -51,40 +53,143 @@ def arguments():
     return parser, parser.parse_args()
 
 
+def raster_files(root, recursive):
+    pending = [root]
+    files = []
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                path = Path(entry.path)
+                if path.suffix.lower() in EXTENSIONS and entry.is_file(follow_symlinks=False):
+                    files.append(path.relative_to(root))
+                elif recursive and entry.is_dir(follow_symlinks=False):
+                    pending.append(path)
+    return sorted(files)
+
+
+def resolved(path, *, strict=False):
+    try:
+        return path.resolve(strict=strict)
+    except RuntimeError as error:
+        # Python 3.10–3.12 report a symlink loop as RuntimeError.
+        raise ValueError(str(error)) from error
+
+
+def expanded_name(argument):
+    name = os.path.expanduser(os.fspath(argument))
+    if name.startswith("~"):
+        raise ValueError(f"Could not determine home directory for {argument}")
+    return name
+
+
+def output_parent(path, *, mounted_root=False):
+    # The host creates the selected mount root. Under that mount, the runner
+    # can create missing directories but needs existing directory links to work.
+    missing = []
+    while True:
+        try:
+            mode = path.stat().st_mode
+        except FileNotFoundError:
+            if path.name == "..":
+                raise
+            if path.is_symlink():
+                if not mounted_root:
+                    raise
+                path = path.parent / path.readlink()
+            else:
+                missing.append(path.name)
+                path = path.parent
+            continue
+        if not stat.S_ISDIR(mode):
+            raise NotADirectoryError(f"Output parent is not a directory: {path}")
+        return resolved(path, strict=True).joinpath(*reversed(missing))
+
+
+def check_output(destination, source, overwrite):
+    if destination == source:
+        raise ValueError("Output must not replace the source image")
+    try:
+        mode = destination.lstat().st_mode
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(mode):
+        target = resolved(destination)
+        if target == source:
+            raise ValueError("Output must not replace the source image")
+        is_directory = destination.is_dir()
+    else:
+        is_directory = stat.S_ISDIR(mode)
+    if is_directory:
+        raise ValueError(f"Output is a directory: {destination}")
+    if not overwrite:
+        raise ValueError(f"Output exists: {destination}; use --overwrite to replace it")
+
+
+def manifest_path(path):
+    name = path.as_posix()
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise ValueError(f"Job path must be valid UTF-8: {name!r}") from error
+    return name
+
+
 def plan_jobs(args):
-    source = args.input.expanduser().resolve(strict=True)
-    if source.is_file():
+    name = expanded_name(args.input)
+    if not name:
+        raise ValueError("Input path must not be empty")
+    # stat the supplied spelling before pathlib removes a trailing slash or dot.
+    source_mode = os.stat(name).st_mode
+    source = resolved(Path(name), strict=True)
+    if args.output is not None and not os.fspath(args.output):
+        raise ValueError("Output path must not be empty")
+    output = Path(expanded_name(args.output)) if args.output is not None else None
+    if stat.S_ISREG(source_mode):
         if args.recursive:
             raise ValueError("--recursive requires a directory")
         if source.suffix.lower() not in EXTENSIONS:
             raise ValueError(f"Unsupported raster extension: {source.suffix}")
-        output = args.output.expanduser().absolute() if args.output else source.with_suffix(".svg")
-        if output.is_dir():
+        # pathlib normalizes away a trailing slash or dot. Both request a directory.
+        if output is not None and os.path.basename(args.output) in ("", ".", ".."):
             raise ValueError("For a single input, --output must be a filename")
-        input_root, output_root = source.parent, output.parent.resolve()
-        jobs = [{"input": source.name, "output": output.name}]
-    elif source.is_dir():
+        output = output or source.with_suffix(".svg")
+        input_root, output_root = source.parent, output_parent(output.parent, mounted_root=True)
+        paths = [(Path(source.name), Path(output.name))]
+    elif stat.S_ISDIR(source_mode):
         input_root = source
-        output_root = args.output.expanduser().resolve() if args.output else source
-        candidates = source.rglob("*") if args.recursive else source.iterdir()
-        files = sorted(path for path in candidates if not path.is_symlink() and path.is_file() and path.suffix.lower() in EXTENSIONS)
-        jobs = [{"input": path.relative_to(source).as_posix(), "output": path.relative_to(source).with_suffix(".svg").as_posix()} for path in files]
+        output_root = output_parent(output, mounted_root=True) if output is not None else source
+        paths = ((path, path.with_suffix(".svg")) for path in raster_files(source, args.recursive))
     else:
         raise ValueError("Input must be a regular file or directory")
+
+    jobs = []
+    parents = {Path("."): Path(".")}
+    required_directories = set()
+    outputs = set()
+    for input_path, output_path in paths:
+        parent = output_path.parent
+        if parent not in parents:
+            actual_parent = output_parent(output_root / parent)
+            try:
+                relative_parent = actual_parent.relative_to(output_root)
+            except ValueError:
+                raise ValueError(f"Output directory is outside {output_root}: {actual_parent}") from None
+            parents[parent] = relative_parent
+            required_directories.add(relative_parent)
+            required_directories.update(relative_parent.parents)
+        # The runner replaces the final directory entry. Resolve only its parent,
+        # and pass that same location relative to the bind mount in the manifest.
+        destination = parents[parent] / output_path.name
+        if destination in outputs:
+            raise ValueError(f"Multiple inputs would write {output_root / destination}; rename one input")
+        outputs.add(destination)
+        check_output(output_root / destination, input_root / input_path, args.overwrite)
+        jobs.append({"input": manifest_path(input_path), "output": manifest_path(destination)})
     if not jobs:
         raise ValueError("No supported raster files found")
-    outputs = set()
-    for job in jobs:
-        destination = output_root / job["output"]
-        if destination in outputs:
-            raise ValueError(f"Multiple inputs would write {destination}; rename one input")
-        outputs.add(destination)
-        if destination.resolve() == (input_root / job["input"]).resolve():
-            raise ValueError("Output must not replace the source image")
-        if destination.is_dir():
-            raise ValueError(f"Output is a directory: {destination}")
-        if (destination.exists() or destination.is_symlink()) and not args.overwrite:
-            raise ValueError(f"Output exists: {destination}; use --overwrite to replace it")
+    conflicts = outputs & required_directories
+    if conflicts:
+        raise ValueError(f"Output is also required as a directory: {output_root / min(conflicts)}")
     output_root.mkdir(parents=True, exist_ok=True)
     return input_root, output_root, jobs
 

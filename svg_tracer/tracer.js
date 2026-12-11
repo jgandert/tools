@@ -14,11 +14,17 @@ function createTracer() {
   const dist2 = (a, b) => sq(a.x - b.x) + sq(a.y - b.y);
   const dist = (a, b) => Math.sqrt(dist2(a, b));
   const cross = (a, b, c) => (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+  const equalCoordinates = (a,b) => a.x===b.x&&a.y===b.y;
   const same = (a, b) => dist2(a, b) < 1e-16;
-  // Dyadic rounding preserves shared coordinates exactly in decimal SVG output.
+  // Snap fitted points to a common binary lattice.
   const snap = x => Math.round(x * 65536) / 65536;
   const point = (x, y) => ({x: snap(x), y: snap(y)});
-  const fmt = x => String(Object.is(x, -0) ? 0 : x);
+  function fmt(x) {
+    if(Number.isInteger(x)||!Number.isSafeInteger(x*65536))return String(x);
+    // A fractional value with a safe integer lattice index needs at most 16
+    // decimal places. Keep endpoints and tangent handles on their supporting line.
+    return x.toFixed(16).replace(/0+$/,'');
+  }
   const xy = p => `${fmt(p.x)} ${fmt(p.y)}`;
   const area = p => { let a = 0; for (let i = 0; i < p.length - 1; i++) a += p[i].x*p[i+1].y - p[i+1].x*p[i].y; return a / 2; };
   const line = (a, b) => ({type: 'L', a, b});
@@ -26,8 +32,10 @@ function createTracer() {
     {type: 'C', a: s.b, c1: s.c2, c2: s.c1, b: s.a} :
     {...s, a: s.b, b: s.a, sweep: 1 - s.sweep, start: s.start + s.delta, delta: -s.delta};
   function segmentDistance(p,a,b,projection=null) {
-    const den=dist2(a,b),t=den?clamp(((p.x-a.x)*(b.x-a.x)+(p.y-a.y)*(b.y-a.y))/den,0,1):0;
-    const x=a.x+t*(b.x-a.x),y=a.y+t*(b.y-a.y);
+    const dx=b.x-a.x,dy=b.y-a.y,den=dx*dx+dy*dy;
+    const t=den?clamp(((p.x-a.x)*dx+(p.y-a.y)*dy)/den,0,1):0;
+    // Returning b exactly also keeps this projection inside its segment bounds.
+    const x=t===1?b.x:a.x+t*dx,y=t===1?b.y:a.y+t*dy;
     if(projection){projection.q.x=x;projection.q.y=y;projection.t=t;}
     return Math.sqrt(sq(p.x-x)+sq(p.y-y));
   }
@@ -45,13 +53,22 @@ function createTracer() {
     }
     return m.map(r=>r[n]);
   }
-  function leastSquares(rows, values, n) {
+  function normalEquations(n) {
     const A=Array.from({length:n},()=>Array(n).fill(0)), b=Array(n).fill(0);
-    for(let k=0;k<rows.length;k++) for(let i=0;i<n;i++) {
-      b[i]+=rows[k][i]*values[k];
-      for(let j=0;j<n;j++) A[i][j]+=rows[k][i]*rows[k][j];
-    }
-    return solve(A,b);
+    return {
+      add(row,value) {
+        for(let i=0;i<n;i++) {
+          b[i]+=row[i]*value;
+          for(let j=0;j<n;j++)A[i][j]+=row[i]*row[j];
+        }
+      },
+      solution:()=>solve(A,b)
+    };
+  }
+  function leastSquares(rows,values,n) {
+    const equations=normalEquations(n);
+    for(let i=0;i<rows.length;i++)equations.add(rows[i],values[i]);
+    return equations.solution();
   }
   const linear = Float64Array.from({length:256},(_,i)=>i/255<=.04045 ? i/255/12.92 : ((i/255+.055)/1.055)**2.4);
   function lab(r,g,b) {
@@ -65,13 +82,25 @@ function createTracer() {
   }
   const cd = (a,b) => sq(a[0]-b[0])+sq(a[1]-b[1])+sq(a[2]-b[2]);
   const hex = rgb => '#'+rgb.map(v=>clamp(Math.round(v),0,255).toString(16).padStart(2,'0')).join('');
+  const normalizePaint = rgb => {
+    if(rgb.every(value=>value<=3))rgb.fill(0);
+    if(rgb.every(value=>value>=252))rgb.fill(255);
+    return rgb;
+  };
 
   function prepare(data,w,h,noise) {
     const n=w*h, rgb=new Uint8Array(n*3), opaque=new Uint8Array(n), alpha=new Uint8Array(n);
     for(let p=0;p<n;p++) { alpha[p]=data[4*p+3];opaque[p]=alpha[p]>=128?1:0; for(let c=0;c<3;c++) rgb[3*p+c]=data[4*p+c]; }
-    if(noise<=0) return {rgb,opaque,alpha};
+    const sigma=6*noise*noise;
+    // A positive finite noise value can still square to zero. Equal neighbors
+    // would otherwise receive a NaN weight and silently turn their paint black.
+    if(sigma===0) return {rgb,opaque,alpha};
     // A range-gated local average, not a spatial blur across contrasting fills.
-    const out=new Uint8Array(rgb), sigma=6*noise*noise;
+    const out=new Uint8Array(rgb);
+    // Squared byte distances are integers, and accepted weights are positive.
+    // Lazily cache only observed distances when the available neighborhood
+    // work can amortize the table, including at the largest noise setting.
+    const rangeWeights=n>=64&&sigma*4<=8*n?new Float64Array(Math.min(195075,Math.floor(sigma*4))+1):null;
     for(let y=0;y<h;y++) for(let x=0;x<w;x++) {
       const p=y*w+x,i=p*3; if(!opaque[p]) continue;
       let sr=rgb[i],sg=rgb[i+1],sb=rgb[i+2],sw=1;
@@ -80,15 +109,16 @@ function createTracer() {
         const q=p+dy*w+dx,j=q*3; if(!opaque[q]) continue;
         const d=sq(rgb[j]-rgb[i])+sq(rgb[j+1]-rgb[i+1])+sq(rgb[j+2]-rgb[i+2]);
         if(d>sigma*4) continue;
-        const wt=Math.exp(-d/sigma)*(dx&&dy?.5:.75);
+        const rangeWeight=rangeWeights?(rangeWeights[d]||(rangeWeights[d]=Math.exp(-d/sigma))):Math.exp(-d/sigma);
+        const wt=rangeWeight*(dx&&dy?.5:.75);
         sr+=wt*rgb[j];sg+=wt*rgb[j+1];sb+=wt*rgb[j+2];sw+=wt;
       }
       out[i]=Math.round(sr/sw);out[i+1]=Math.round(sg/sw);out[i+2]=Math.round(sb/sw);
     }
     return {rgb:out,opaque,alpha};
   }
-  function quantize(rgb,opaque,w,h,kWanted,noise,preserveDetails=true,alpha=null,sourceData=null) {
-    const n=w*h, bins=new Map(), step=1;
+  function quantize(rgb,opaque,w,h,kWanted,noise,preserveDetails,alpha=null,sourceData=null) {
+    const n=w*h, bins=new Map();
     // Prefer flat interior samples. Edge mixtures should not become extra paints.
     // Auto needs stricter flat-core evidence; explicit counts admit more of
     // the tiny or low-contrast paints before applying the requested count.
@@ -102,22 +132,31 @@ function createTracer() {
       }
       return variation<=threshold?1:(kWanted?.015:.005);
     }
-    for(let p=0;p<n;p+=step) if(opaque[p]) {
+    for(let p=0;p<n;p++) if(opaque[p]) {
       const i=p*3,wt=sampleWeight(p);
       const key=(rgb[i]>>3)*1024+(rgb[i+1]>>3)*32+(rgb[i+2]>>3);
-      let b=bins.get(key); if(!b) {b={w:0,s:[0,0,0],squared:0};bins.set(key,b);}
+      let b=bins.get(key); if(!b) {b={w:0,s:[0,0,0],localMean:kWanted?[0,0,0]:null,spread:0};bins.set(key,b);}
       b.w+=wt;for(let c=0;c<3;c++) b.s[c]+=wt*rgb[i+c];
-      if(kWanted)b.squared+=wt*(sq(rgb[i])+sq(rgb[i+1])+sq(rgb[i+2]));
+      if(kWanted) {
+        // Weighted Welford updates keep a tiny explicit paint's variance
+        // without subtracting large moments, even in a four-million-pixel bin.
+        const fraction=wt/b.w;
+        for(let c=0;c<3;c++) {
+          const offset=rgb[i+c]&7,delta=offset-b.localMean[c];
+          b.localMean[c]+=fraction*delta;
+          b.spread+=wt*delta*(offset-b.localMean[c]);
+        }
+      }
     }
-    if(!bins.size) return {palette:[],labels:new Int16Array(n).fill(-1)};
+    if(!bins.size) return {palette:[],labels:new Int16Array(n).fill(-1),sourceCoverageVerified:false};
     if(kWanted) {
       // Refine only the strongest varying buckets. Each contains at most 512
       // exact RGB values, so 64 requested paints add at most 32,768 samples.
-      const varying=[...bins.values()].map(b=>({b,spread:b.squared-b.s.reduce((s,v)=>s+v*v,0)/b.w}));
+      const varying=[...bins.values()];
       varying.sort((a,b)=>b.spread-a.spread);
       const refined=varying.slice(0,kWanted).filter(({spread})=>spread>.001);
-      for(const {b} of refined)b.fine=new Map();
-      if(refined.length)for(let p=0;p<n;p+=step)if(opaque[p]) {
+      for(const b of refined)b.fine=new Map();
+      if(refined.length)for(let p=0;p<n;p++)if(opaque[p]) {
         const i=p*3,key=(rgb[i]>>3)*1024+(rgb[i+1]>>3)*32+(rgb[i+2]>>3),fine=bins.get(key).fine;
         if(!fine)continue;
         const exact=rgb[i]*65536+rgb[i+1]*256+rgb[i+2],wt=sampleWeight(p);
@@ -125,7 +164,7 @@ function createTracer() {
         b.w+=wt;for(let c=0;c<3;c++)b.s[c]+=wt*rgb[i+c];
       }
     }
-    const samples=[...bins.values()].flatMap(b=>b.fine?[...b.fine.values()]:[b]).map(b=>{const rgb=b.s.map(x=>Math.round(x/b.w));return {w:b.w,rgb,v:lab(...rgb)};});
+    const samples=[...bins.values()].flatMap(b=>b.fine?[...b.fine.values()]:[b]).map(b=>{const rgb=b.s.map(x=>Math.round(x/b.w));return {w:b.w,rgb,v:lab(...rgb),err:0};});
     samples.sort((a,b)=>b.w-a.w);
     const total=samples.reduce((s,b)=>s+b.w,0), maxK=Math.min(kWanted||16,samples.length);
     let centers=[samples[0].v.slice()], best=null;
@@ -134,7 +173,7 @@ function createTracer() {
         const sums=centers.map(()=>[0,0,0,0]);let movement=0;
         for(const s of samples) {
           let j=0,d=Infinity;for(let c=0;c<centers.length;c++) {const e=cd(s.v,centers[c]);if(e<d){d=e;j=c;}}
-          s.cluster=j;s.err=d;const t=sums[j];t[3]+=s.w;for(let c=0;c<3;c++)t[c]+=s.w*s.v[c];
+          const t=sums[j];t[3]+=s.w;for(let c=0;c<3;c++)t[c]+=s.w*s.v[c];
         }
         centers=centers.map((c,j)=>{
           if(!sums[j][3])return c;const v=sums[j].slice(0,3).map(t=>t/sums[j][3]);movement+=cd(c,v);return v;
@@ -143,10 +182,10 @@ function createTracer() {
       }
       let error=0;const mass=centers.map(()=>0);
       for(const s of samples) {let j=0,d=Infinity;for(let c=0;c<centers.length;c++){const e=cd(s.v,centers[c]);if(e<d){d=e;j=c;}}
-        s.cluster=j;s.err=d;error+=s.w*d;mass[j]+=s.w;}
+        s.err=d;error+=s.w*d;mass[j]+=s.w;}
       // Explicit model-size penalty, deliberately conservative about tiny accents.
       const objective=error+total*.000055*k+mass.reduce((v,m)=>v+(m<total*.0008?total*.0001:0),0);
-      if(!best||objective<best.score||kWanted) best={centers:centers.map(c=>c.slice()),score:objective,error};
+      if(!best||objective<best.score||kWanted) best={centers:centers.map(c=>c.slice()),score:objective};
       if(k===maxK)break;
       let seed=null,score=-1;
       for(const s of samples){const v=s.err*Math.sqrt(s.w);if(v>score){score=v;seed=s.v;}}
@@ -163,7 +202,7 @@ function createTracer() {
     const palette=centers.map((v,j)=>{
       const rgb=hist[j].map(arr=>{let acc=0;for(let i=0;i<256;i++){acc+=arr[i];if(acc>=weights[j]/2)return i;}return 0;});
       if(!weights[j]) {let s=samples.reduce((a,b)=>cd(a.v,v)<cd(b.v,v)?a:b);rgb.splice(0,3,...s.rgb);}
-      if(rgb.every(x=>x<=3))rgb.fill(0);if(rgb.every(x=>x>=252))rgb.fill(255);
+      normalizePaint(rgb);
       return {rgb,lab:lab(...rgb),hex:hex(rgb)};
     });
     // Merge numerically identical paints, even if an excessive count was requested.
@@ -173,11 +212,11 @@ function createTracer() {
     // global color-count penalty and promoting every JPEG fringe to a paint.
     const sourceAliases=[];
     let recoveredPaints=preserveDetails?recoverDetailPaints(rgb,opaque,w,h,palette,noise,!kWanted,alpha,sourceData,sourceAliases):0;
-    // A clean opaque three-paint raster has a stronger invariant than local
-    // plateaus: all of its RGB samples lie in one coverage triangle, within
-    // byte-rounding error. Use that evidence only when the complete source
-    // verifies it; noisy, translucent, collinear, and larger palettes retain
-    // the ordinary spatial decoder. An explicit two-paint request stays capped.
+    // Repeated source colors can support one coverage triangle under a bounded
+    // aggregate RGB residual. Admission does not prove per-channel roundability.
+    // The model supplies ownership and mixture records; its flag also selects
+    // original RGB for boundary projection fallbacks, even with positive noise.
+    // Ineligible sources retain spatial decoding; two-paint requests stay capped.
     const coverageModel=preserveDetails&&(!kWanted||kWanted===3)&&palette.length<=3?
       sourceCoverageModel(rgb,alpha,sourceData,w,h,palette):null;
     if(coverageModel) {
@@ -186,10 +225,14 @@ function createTracer() {
       sourceAliases.length=0;
     }
     const labels=new Int16Array(n).fill(-1);
+    let previousRGB=-1,previousLabel=-1;
     for(let p=0;p<n;p++)if(opaque[p]) {
+      const key=rgb[3*p]*65536+rgb[3*p+1]*256+rgb[3*p+2];
+      if(key===previousRGB){labels[p]=previousLabel;continue;}
       const v=lab(rgb[3*p],rgb[3*p+1],rgb[3*p+2]);
       let d=Infinity,j=0;for(let c=0;c<palette.length;c++){const e=cd(v,palette[c].lab);if(e<d){d=e;j=c;}}
       labels[p]=j;
+      previousRGB=key;previousLabel=j;
     }
     // Perceptual nearest paint is NOT a valid antialias decoder. A black/white
     // mixture can be closer to blue in Oklab than to either endpoint. Resolve
@@ -197,7 +240,7 @@ function createTracer() {
     const correction=resolveMixtures(rgb,opaque,labels,palette,w,h,noise,coverageModel);
     const folded=foldSourceAliases(rgb,labels,palette,correction,sourceAliases,w);
     recoveredPaints-=folded.removed;
-    return {palette:folded.palette,labels,recoveredPaints,...correction};
+    return {palette:folded.palette,labels,recoveredPaints,sourceCoverageVerified:!!coverageModel,...correction};
   }
   function sourceCoverageModel(rgb,alpha,sourceData,w,h,palette) {
     const data=sourceData||rgb,stride=sourceData?4:3,n=w*h,observations=new Map();
@@ -219,8 +262,10 @@ function createTracer() {
     // Flat 2x2 source patches are paint evidence, even when their colors lie
     // inside another paint triangle. Never reinterpret a fourth accent as AA.
     const paintEvidence=new Set();
-    for(let y=0;y<h-1;y++)for(let x=0;x<w-1;x++) {
+    // Three observed colors are already the three candidate paints.
+    if(observations.size>3)for(let y=0;y<h-1;y++)for(let x=0;x<w-1;x++) {
       const p=y*w+x,key=keyAt(p);
+      if(paintEvidence.has(key))continue;
       if(keyAt(p+1)===key&&keyAt(p+w)===key&&keyAt(p+w+1)===key)paintEvidence.add(key);
       if(paintEvidence.size>3)return null;
     }
@@ -228,7 +273,7 @@ function createTracer() {
     // the same paint on both parallel flanks still identify an isolated mark;
     // an ordinary antialiased boundary has different paints on its two sides.
     const directions=[[1,0],[0,1],[1,1],[1,-1]];
-    for(let y=1;y<h-1;y++)for(let x=1;x<w-1;x++) {
+    if(observations.size>3)for(let y=1;y<h-1;y++)for(let x=1;x<w-1;x++) {
       const p=y*w+x,key=keyAt(p);
       if(paintEvidence.has(key)||observations.get(key).count<3)continue;
       for(const [dx,dy] of directions) {
@@ -250,6 +295,7 @@ function createTracer() {
     }
     // Squared RGB error from rounding three independent channels is at most
     // 3 * (1/2)^2. This is a source-format bound, not a noise tolerance.
+    // It is necessary, but not sufficient, for a channel-rounding witness.
     const roundingError=.750001;
     for(let i=0;i<candidates.length;i++)for(let j=i+1;j<candidates.length;j++)for(let k=j+1;k<candidates.length;k++) {
       const paints=[candidates[i],candidates[j],candidates[k]];
@@ -369,7 +415,9 @@ function createTracer() {
     }
     const protectedPaints=palette.map(({rgb})=>sharedPaintBins.has((rgb[0]>>3)*1024+(rgb[1]>>3)*32+(rgb[2]>>3)));
     for(const bin of candidates) {
-      const rgb=bin.s.map(v=>Math.round(v/bin.count)),v=lab(...rgb);let best=Infinity,id=-1;
+      // Compare canonical inferred colors, so a near-black/white mode cannot
+      // claim a distinct neighboring paint before snapping to an endpoint.
+      const rgb=normalizePaint(bin.s.map(v=>Math.round(v/bin.count))),v=lab(...rgb);let best=Infinity,id=-1;
       // A coarse modal average cannot replace either of two distinct paints
       // that an explicit count has already separated inside that bucket.
       const key=(rgb[0]>>3)*1024+(rgb[1]>>3)*32+(rgb[2]>>3);
@@ -381,7 +429,7 @@ function createTracer() {
       if(!modes[id]||score>modes[id].score)modes[id]={rgb,score};
     }
     for(let i=0;i<palette.length;i++)if(modes[i]) {
-      const rgb=modes[i].rgb;if(rgb.every(x=>x<=3))rgb.fill(0);if(rgb.every(x=>x>=252))rgb.fill(255);
+      const rgb=modes[i].rgb;
       palette[i]={rgb,lab:lab(...rgb),hex:hex(rgb)};
     }
     if(!allowNew)return 0;
@@ -396,19 +444,21 @@ function createTracer() {
       const rgb=bin.s.map(v=>Math.round(v/bin.count));
       // Normalize before checking separation so near-black cores cannot add a
       // second black paint after the palette already contains black.
-      if(rgb.every(x=>x<=3))rgb.fill(0);if(rgb.every(x=>x>=252))rgb.fill(255);
+      normalizePaint(rgb);
       const v=lab(...rgb);
       if(palette.some(p=>cd(p.lab,v)<minSeparation||rgb.every((value,channel)=>Math.abs(value-p.rgb[channel])<=nearPaint)))continue;
-      let residual=Infinity;
-      for(let i=0;i<palette.length;i++)for(let j=i+1;j<palette.length;j++) {
-        const a=palette[i].rgb,b=palette[j].rgb,d=b.map((x,c)=>x-a[c]),den=d.reduce((s,x)=>s+x*x,0);
-        if(!den)continue;const t=clamp(rgb.reduce((s,x,c)=>s+(x-a[c])*d[c],0)/den,0,1);
-        residual=Math.min(residual,rgb.reduce((s,x,c)=>s+sq(x-a[c]-t*d[c]),0));
+      if(bin.core<4) {
+        const threshold=3*sq(bin.core<1?Math.max(14,noise*2.5):Math.max(7,noise));
+        let explained=false;
+        for(let i=0;i<palette.length&&!explained;i++)for(let j=i+1;j<palette.length;j++) {
+          const a=palette[i].rgb,b=palette[j].rgb,d=b.map((x,c)=>x-a[c]),den=d.reduce((s,x)=>s+x*x,0);
+          if(!den)continue;const t=clamp(rgb.reduce((s,x,c)=>s+(x-a[c])*d[c],0)/den,0,1);
+          if(rgb.reduce((s,x,c)=>s+sq(x-a[c]-t*d[c]),0)<threshold){explained=true;break;}
+        }
+        if(explained)continue;
       }
       // A directional plateau alone is not sufficient evidence: edge mixtures
       // must remain mixtures. A genuine compact flat core can disambiguate it.
-      if(residual<3*sq(Math.max(7,noise))&&bin.core<4)continue;
-      if(bin.core<1&&residual<3*sq(Math.max(14,noise*2.5)))continue;
       if(bin.sourceSum) {
         const sum=bin.core>=4?bin.sourceCoreSum:bin.sourceSum;
         const mass=bin.core>=4?bin.core:bin.count;
@@ -419,7 +469,8 @@ function createTracer() {
     }
 
     // Verify filtered support against the original pixels, but keep each new
-    // shade through mixture resolution so removing it cannot move other labels.
+    // shade through mixture resolution so removing it cannot change unrelated
+    // pixels' decoding.
     // Fold qualifying shades into their source-supported base paint afterward.
     // Match the range scale used by prepare(), with a cap to keep distinct
     // accents recoverable even at the highest cleanup settings. Both channel
@@ -430,35 +481,33 @@ function createTracer() {
     for(let i=palette.length-1;i>=startingPaints;i--) {
       const source=sourceEstimates[i];
       if(!source)continue;
-      if(source.every(value=>value<=3))source.fill(0);
-      if(source.every(value=>value>=252))source.fill(255);
-      const sourceLab=lab(...source),qualified=[];
+      normalizePaint(source);
+      const sourceLab=lab(...source);let target=-1,nearest=Infinity;
       for(let j=0;j<startingPaints;j++) {
         const distance=cd(basePaints[j].lab,sourceLab);
         const channelDistance=Math.max(...source.map((value,channel)=>Math.abs(value-basePaints[j].rgb[channel])));
-        if(distance<minSeparation||channelDistance<=nearPaint||distance<sourceDistanceLimit&&channelDistance<=sourceTolerance) qualified.push({j,distance});
+        if((distance<minSeparation||channelDistance<=nearPaint||distance<sourceDistanceLimit&&channelDistance<=sourceTolerance)&&distance<nearest){target=j;nearest=distance;}
       }
-      qualified.sort((a,b)=>a.distance-b.distance||a.j-b.j);
-      if(qualified.length)sourceAliases.push({index:i,target:qualified[0].j});
+      if(target>=0)sourceAliases.push({index:i,target});
     }
     return recovered;
   }
 
   function resolveMixtures(rgb,opaque,labels,palette,w,h,noise,coverageModel=null) {
     if(coverageModel)return resolveSourceCoverage(labels,w,h,coverageModel);
-    const n=w*h,k=palette.length,seed=new Int16Array(n).fill(-1),direct=new Int16Array(n).fill(-1),directError=new Float32Array(n),interiorSeed=new Uint8Array(n),interiorCore=new Uint8Array(n);
+    // Public palettes have at most 64 paints, so signed bytes retain -1..63.
+    const n=w*h,k=palette.length,seed=new Int8Array(n).fill(-1),direct=new Int8Array(n).fill(-1),directError=new Float32Array(n),interiorSeed=new Uint8Array(n),interiorCore=new Uint8Array(n);
     const separation=palette.map((a,i)=>{
       let d=Infinity;for(let j=0;j<k;j++)if(j!==i)d=Math.min(d,a.rgb.reduce((s,v,c)=>s+sq(v-palette[j].rgb[c]),0));
       return d;
     });
     const radius2=3*sq(Math.max(10,noise*1.6)),uncertain=[],mixtures=new Map();
     const interiorRange=Math.max(8,Math.min(16,noise*1.2));
-    let relabeledPixels=0;
     for(let p=0;p<n;p++)if(opaque[p]) {
       let best=Infinity,win=0;
       for(let j=0;j<k;j++) {
         const c=palette[j].rgb,d=sq(rgb[3*p]-c[0])+sq(rgb[3*p+1]-c[1])+sq(rgb[3*p+2]-c[2]);
-        if(d<best){best=d;win=j;}
+        if(d<best){best=d;win=j;if(d===0)break;}
       }
       direct[p]=win;directError[p]=best;
       const pure=best<=Math.min(radius2,separation[win]*.04);
@@ -486,7 +535,7 @@ function createTracer() {
       if(interior||pure) {
         interiorCore[p]=interior?1:0;
         interiorSeed[p]=pure?0:1;
-        seed[p]=win;if(labels[p]!==win)relabeledPixels++;labels[p]=win;
+        seed[p]=win;
       } else uncertain.push(p);
     }
     // A palette match alone can be an AA mixture of two other local paints.
@@ -532,16 +581,24 @@ function createTracer() {
         uncertain.push(p);
       }
     }
-    const near=new Float64Array(k),nearPixel=new Int32Array(k);let threePaintPixels=0,weakPaintPixels=0;
+    // Count each decoder decision against the pixel's original perceptual label.
+    let relabeledPixels=0;
+    for(let p=0;p<n;p++)if(seed[p]>=0&&seed[p]!==labels[p]) {
+      labels[p]=seed[p];
+      relabeledPixels++;
+    }
+    if(k===1)return {relabeledPixels,uncertainPixels:uncertain.length,weakPaintPixels:0,mixtures};
+    const near=new Float64Array(k),nearPixel=new Int32Array(k);let weakPaintPixels=0;
     for(const p of uncertain) {
       const x=p%w,y=Math.floor(p/w);near.fill(Infinity);nearPixel.fill(-1);
+      let found=0;
       for(const radius of [3,6,12]) {
         for(let dy=-radius;dy<=radius;dy++)for(let dx=-radius;dx<=radius;dx++) {
           if(x+dx<0||x+dx>=w||y+dy<0||y+dy>=h)continue;
           const j=seed[p+dy*w+dx];if(j<0)continue;
-          const dd=dx*dx+dy*dy;if(dd<near[j]){near[j]=dd;nearPixel[j]=p+dy*w+dx;}
+          const dd=dx*dx+dy*dy;if(dd<near[j]){if(!Number.isFinite(near[j]))found++;near[j]=dd;nearPixel[j]=p+dy*w+dx;}
         }
-        if(near.filter(Number.isFinite).length>=2)break;
+        if(found>=2)break;
       }
       const candidates=[];for(let j=0;j<k;j++)if(Number.isFinite(near[j]))candidates.push(j);
       if(!candidates.length)continue;
@@ -618,16 +675,16 @@ function createTracer() {
         for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++)if((dx||dy)&&x+dx>=0&&x+dx<w&&y+dy>=0&&y+dy<h&&direct[p+dy*w+dx]===candidate)support++;
         if(support>=2){win=candidate;mixture=null;weakPaintPixels++;}
       }
-      if(mixture){mixtures.set(p,mixture);if(mixture.paints.length===3)threePaintPixels++;}
+      if(mixture)mixtures.set(p,mixture);
       if(win!==labels[p]){labels[p]=win;relabeledPixels++;}
     }
-    return {relabeledPixels,uncertainPixels:uncertain.length,threePaintPixels,weakPaintPixels,mixtures};
+    return {relabeledPixels,uncertainPixels:uncertain.length,weakPaintPixels,mixtures};
   }
 
   function resolveSourceCoverage(labels,w,h,model) {
-    const n=labels.length,sourceSeeds=new Int16Array(n).fill(-1),mixtures=new Map();
+    const n=labels.length,sourceSeeds=new Int8Array(n).fill(-1),mixtures=new Map();
     const near=new Float64Array(3),nearPixel=new Int32Array(3),fits=model.coverages;
-    let relabeledPixels=0,uncertainPixels=0,threePaintPixels=0;
+    let relabeledPixels=0,uncertainPixels=0;
     for(let p=0;p<n;p++) {
       const {weights,winner:win}=fits.get(model.keyAt(p));
       if(weights[win]>=.95)sourceSeeds[p]=win;
@@ -641,7 +698,7 @@ function createTracer() {
       // Seeds locate the side of a third paint for boundary sampling. The
       // verified coverage determines ownership; distance is not allowed to
       // erase a low-contrast narrow paint in favor of a worse RGB fit.
-      for(const radius of [3,6,12]) {
+      for(const radius of [1,3,6,12]) {
         for(let dy=-radius;dy<=radius;dy++)for(let dx=-radius;dx<=radius;dx++) {
           if(x+dx<0||x+dx>=w||y+dy<0||y+dy>=h)continue;
           const q=p+dy*w+dx,color=sourceSeeds[q];if(color<0)continue;
@@ -649,11 +706,14 @@ function createTracer() {
         }
         if(colors.every(paint=>nearPixel[paint.color]>=0))break;
       }
+      // The current owner is on this pixel's side of every incident boundary.
+      // It can locate itself when a narrow paint has no nearly pure seed nearby,
+      // but must not become a seed lent to other pixels or other paint sides.
+      if(nearPixel[fit.winner]<0)nearPixel[fit.winner]=p;
       if(colors.some(paint=>nearPixel[paint.color]<0))continue;
       mixtures.set(p,{paints:colors.map(paint=>({...paint,seed:nearPixel[paint.color]})),residual:fit.residual});
-      if(colors.length===3)threePaintPixels++;
     }
-    return {relabeledPixels,uncertainPixels,threePaintPixels,weakPaintPixels:0,mixtures};
+    return {relabeledPixels,uncertainPixels,weakPaintPixels:0,mixtures};
   }
 
   function foldSourceAliases(rgb,labels,palette,correction,aliases,w) {
@@ -669,6 +729,12 @@ function createTracer() {
     for(let p=0;p<labels.length;p++)if(labels[p]>=0)labels[p]=remap[labels[p]];
     const mixtures=new Map();
     for(const [p,mix] of correction.mixtures) {
+      if(!mix.paints.some(item=>targets.has(item.color))) {
+        // These endpoints keep their local RGB fit through palette compaction.
+        const paints=mix.paints.map(item=>({...item,color:remap[item.color]}));
+        mixtures.set(p,{paints,residual:mix.residual});
+        continue;
+      }
       const byColor=new Map();
       for(const item of mix.paints) {
         const color=remap[item.color],previous=byColor.get(color);
@@ -682,6 +748,11 @@ function createTracer() {
       }
       const paints=[...byColor.values()];
       if(paints.length<2)continue;
+      if(paints.length<mix.paints.length) {
+        let winner=byColor.get(labels[p]);
+        for(const item of paints)if(item.weight>winner.weight)winner=item;
+        labels[p]=winner.color;
+      }
       const weight=paints.reduce((sum,item)=>sum+item.weight,0);
       for(const item of paints)item.weight/=weight;
       let residual=0;
@@ -693,34 +764,40 @@ function createTracer() {
       mixtures.set(p,{paints,residual});
     }
     correction.mixtures=mixtures;
-    correction.threePaintPixels=[...mixtures.values()].filter(mix=>mix.paints.length===3).length;
     return {palette:compacted,removed:targets.size};
   }
 
   function refineSourceOwnership(data, labels, ids, faces, palette, width, height, noise, mixtures) {
-    if (noise <= 0) return 0;
+    if (noise <= 0 || palette.length < 3) return 0;
 
     const largest = new Map();
     for (const face of faces) largest.set(face.color, Math.max(largest.get(face.color) || 0, face.size));
     const candidates = faces.map((face) =>
-      face.color >= 0 && face.size < largest.get(face.color) ? {face, opaque: true, groups: new Map()} : null,
+      face.color >= 0 && face.size < largest.get(face.color) ? {face, groups: new Map()} : null,
     );
+    if (!candidates.some(Boolean)) return 0;
+    for (let pixel = 0; pixel < labels.length; pixel++) {
+      if (data[4 * pixel + 3] !== 255) candidates[ids[pixel]] = null;
+    }
     for (let pixel = 0; pixel < labels.length; pixel++) {
       const candidate = candidates[ids[pixel]];
       if (!candidate) continue;
-      if (data[pixel * 4 + 3] !== 255) candidate.opaque = false;
       const x = pixel % width;
       const y = Math.floor(pixel / width);
-      const neighbors = new Set();
+      const neighbors = new Map();
       for (let dy = -1; dy <= 1; dy++) {
         for (let dx = -1; dx <= 1; dx++) {
           if ((!dx && !dy) || x + dx < 0 || x + dx >= width || y + dy < 0 || y + dy >= height) continue;
-          const color = labels[pixel + dy * width + dx];
-          if (color !== candidate.face.color) neighbors.add(color);
+          const q = pixel + dy * width + dx, color = labels[q];
+          if (color === candidate.face.color) continue;
+          // A diagonal sample must be reachable inside this 3-by-3 opaque patch.
+          const reachable = data[4 * q + 3] === 255 && (!dx || !dy ||
+            data[4 * (pixel + dx) + 3] === 255 || data[4 * (pixel + dy * width) + 3] === 255);
+          neighbors.set(color, neighbors.get(color) || reachable);
         }
       }
-      if (neighbors.size !== 2 || [...neighbors].some((color) => color < 0)) continue;
-      const pair = [...neighbors].sort((a, b) => a - b);
+      if (neighbors.size !== 2 || [...neighbors].some(([color, reachable]) => color < 0 || !reachable)) continue;
+      const pair = [...neighbors.keys()].sort((a, b) => a - b);
       const key = pair.join(",");
       let group = candidate.groups.get(key);
       if (!group) {
@@ -729,7 +806,7 @@ function createTracer() {
       }
       group.pixels.push(pixel);
     }
-    const active = candidates.filter((candidate) => candidate?.opaque && candidate.groups.size);
+    const active = candidates.filter((candidate) => candidate?.groups.size);
     if (!active.length) return 0;
 
     const errors = palette.map(() => new Map());
@@ -840,22 +917,18 @@ function createTracer() {
         const B = palette[b].rgb;
         const quality = Math.max(3, tails[a], tails[b]);
         const advantage = Math.max(quality, tailC);
-        const fits = group.pixels.map((pixel) => {
-          const point = [data[pixel * 4], data[pixel * 4 + 1], data[pixel * 4 + 2]];
-          return {pixel, point, ...segmentFit(point, A, B)};
-        });
-        if (fits.reduce((sum, fit) => sum + fit.error, 0) / fits.length > quality) continue;
-
         // C can own a three-paint pixel with only one third of its coverage.
         // Keep ties and compare against every mixture where C has the largest weight.
         const midA = C.map((value, channel) => (value + A[channel]) / 2);
         const midB = C.map((value, channel) => (value + B[channel]) / 2);
         const center = C.map((value, channel) => (value + A[channel] + B[channel]) / 3);
-        for (const fit of fits) {
+        for (const pixel of group.pixels) {
+          const point = [data[4 * pixel], data[4 * pixel + 1], data[4 * pixel + 2]];
+          const fit = segmentFit(point, A, B);
           if (fit.error > quality) continue;
-          const retainedError = Math.min(triangleError(fit.point, C, midA, midB), triangleError(fit.point, midA, center, midB));
+          const retainedError = Math.min(triangleError(point, C, midA, midB), triangleError(point, midA, center, midB));
           if (retainedError - fit.error <= advantage) continue;
-          changes.push([fit.pixel, fit.t < 0.5 ? a : b]);
+          changes.push([pixel, fit.t < 0.5 ? a : b]);
         }
       }
     }
@@ -871,101 +944,213 @@ function createTracer() {
     return changes.length;
   }
   function recoverAutoFragments(data, labels, ids, faces, palette, w, h, noise, mixtures) {
-    // A large line drawing can give Auto several paints along the same RGB
-    // mixture line. Resolve only crowded Auto traces, retaining
-    // actual source-color interiors and marks isolated from either mixture side.
-    const mixtureError=3*sq(Math.max(2,noise*.5)),sourceError=3*sq(Math.max(7,noise));
-    const proposals=palette.map((paint,color)=>{
-      const pairs=[];
-      for(let a=0;a<palette.length;a++)for(let b=a+1;b<palette.length;b++) {
-        if(a===color||b===color)continue;
-        const A=palette[a].rgb,D=palette[b].rgb.map((v,c)=>v-A[c]),den=D.reduce((s,v)=>s+v*v,0);
-        if(!den)continue;
-        const t=paint.rgb.reduce((s,v,c)=>s+(v-A[c])*D[c],0)/den;
-        if(t<=.03||t>=.97)continue;
-        const error=paint.rgb.reduce((s,v,c)=>s+sq(v-A[c]-t*D[c]),0);
-        if(error<=mixtureError)pairs.push({a,b,A,D,den,t,mask:((1<<a)|(1<<b))>>>0});
+    const none = {pixels: 0, fragments: 0};
+    if (palette.length < 3) return none;
+    const mixtureError = 3 * sq(Math.max(2, noise * .5)), sourceError = 3 * sq(Math.max(7, noise));
+    const ownAllowance = 3 * sq(Math.max(7, noise * 1.2));
+    const pairs = palette.map((paint, color) => {
+      const matches = [];
+      for (let a = 0; a < palette.length; a++) for (let b = a + 1; b < palette.length; b++) {
+        if (a === color || b === color) continue;
+        const A = palette[a].rgb, D = palette[b].rgb.map((v, c) => v - A[c]);
+        const den = D.reduce((sum, v) => sum + v * v, 0);
+        if (!den) continue;
+        const t = D.reduce((sum, v, c) => sum + (paint.rgb[c] - A[c]) * v, 0) / den;
+        if (t <= .03 || t >= .97) continue;
+        const error = D.reduce((sum, v, c) => sum + sq(paint.rgb[c] - A[c] - t * v), 0);
+        if (error <= mixtureError) matches.push({a, b, A, D, den, mask: ((1 << a) | (1 << b)) >>> 0});
       }
-      return pairs.sort((a,b)=>b.den-a.den);
+      return matches.sort((u, v) => v.den - u.den);
     });
-    if(!proposals.some(pairs=>pairs.length))return {pixels:0,fragments:0};
-    const ownError=new Float64Array(faces.length);
-    const supported=new Uint8Array(faces.length),neighbors=new Uint32Array(faces.length),compatible=new Uint8Array(faces.length).fill(1);
-    for(let y=0;y<h;y++)for(let x=0;x<w;x++) {
-      const p=y*w+x,id=ids[p],color=labels[p];
-      if(color<0||!proposals[color].length)continue;
-      if(data[p*4+3]!==255)compatible[id]=0;
-      for(let c=0;c<3;c++)ownError[id]+=sq(data[p*4+c]-palette[color].rgb[c]);
-      // Use the antialias decoder's initial three-pixel search radius. Both
-      // endpoints must occur locally; a remote palette extreme cannot justify
-      // repainting a local gray mark.
-      for(let dy=-3;dy<=3;dy++)for(let dx=-3;dx<=3;dx++) {
-        if((!dx&&!dy)||x+dx<0||x+dx>=w||y+dy<0||y+dy>=h)continue;
-        const other=labels[p+dy*w+dx];
-        if(other>=0&&other!==color)neighbors[id]|=1<<other;
-      }
-      if(supported[id]||!x||!y||x+1>=w||y+1>=h)continue;
-      let core=true,coreError=0;
-      for(let dy=-1;dy<=1&&core;dy++)for(let dx=-1;dx<=1;dx++) {
-        const q=p+dy*w+dx;
-        if(ids[q]!==id||data[q*4+3]!==255){core=false;break;}
-        for(let c=0;c<3;c++)coreError+=sq(data[q*4+c]-palette[color].rgb[c]);
-      }
-      // RMS source support allows noise in a real small accent; requiring an
-      // exactly flat or single-bin core would erase those legitimate paints.
-      if(core&&coreError<=27*sq(Math.max(7,noise*1.2)))supported[id]=1;
+    if (!pairs.some(matches => matches.length)) return none;
+    const ownError = new Float64Array(faces.length);
+    let hasTransparency = false;
+    const rgbErrorAt = (p, rgb) => sq(data[4*p] - rgb[0]) + sq(data[4*p+1] - rgb[1]) + sq(data[4*p+2] - rgb[2]);
+    for (let p = 0; p < labels.length; p++) {
+      const id = ids[p], color = labels[p];
+      if (data[4*p+3] !== 255) { hasTransparency = true; ownError[id] = Infinity; }
+      else if (color >= 0 && pairs[color].length) ownError[id] += rgbErrorAt(p, palette[color].rgb);
     }
-    // A coherent thin paint may have no 3x3 interior at all. Preserve its
-    // original color evidence over the whole component, including noisy strokes.
-    for(const face of faces)if(ownError[face.id]<=face.size*3*sq(Math.max(7,noise*1.2)))supported[face.id]=1;
-    const selected=faces.map(face=>face.color>=0&&!supported[face.id]&&compatible[face.id]?
-      proposals[face.color].find(pair=>((neighbors[face.id]&pair.mask)>>>0)===pair.mask):null);
-    // Validate the complete source fragment before aliasing. A single opaque
-    // subset must not split a translucent or off-mixture component into pieces.
-    for(let p=0;p<labels.length;p++) {
-      const id=ids[p],proposal=selected[id];
-      if(!proposal||!compatible[id])continue;
-      const {A,D,den}=proposal;
-      const t=clamp((D[0]*(data[p*4]-A[0])+D[1]*(data[p*4+1]-A[1])+D[2]*(data[p*4+2]-A[2]))/den,0,1);
-      const error=sq(data[p*4]-A[0]-t*D[0])+sq(data[p*4+1]-A[1]-t*D[1])+sq(data[p*4+2]-A[2]-t*D[2]);
-      if(error>sourceError)compatible[id]=0;
+    const members = faces.map(f => f.color >= 0 && pairs[f.color].length &&
+      Number.isFinite(ownError[f.id]) && ownError[f.id] > f.size * ownAllowance ? [] : null);
+    if (!members.some(Boolean)) return none;
+    const directions = [[1, 0], [0, 1], [1, 1], [1, -1]];
+    const sourceKey = p => data[4*p+3] === 255 ? data[4*p] * 65536 + data[4*p+1] * 256 + data[4*p+2] : -1;
+    function hasSourceSupport(p, id, rgb) {
+      const x = p % w, y = Math.floor(p / w);
+      if (!x || !y || x + 1 >= w || y + 1 >= h) return false;
+      let coreError = 0;
+      for (let dy = -1; dy <= 1 && coreError <= 9 * ownAllowance; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const q = p + dy*w + dx;
+        if (ids[q] !== id) { coreError = Infinity; break; }
+        coreError += rgbErrorAt(q, rgb);
+      }
+      if (coreError <= 9 * ownAllowance) return true;
+      if (rgbErrorAt(p, rgb) > ownAllowance) return false;
+      // A few off-color tips cannot disprove three repeated source stroke pixels
+      // near their inferred paint between a common pair of flanks, even when the face has no square core.
+      const key = sourceKey(p);
+      for (const [dx, dy] of directions) {
+        const reach = Math.abs(dx) + Math.abs(dy);
+        if (x < reach || y < reach || x + reach >= w || y + reach >= h) continue;
+        const along = dy*w + dx, across = dx*w - dy;
+        if (ids[p-along] !== id || ids[p+along] !== id || sourceKey(p-along) !== key || sourceKey(p+along) !== key) continue;
+        const flank = sourceKey(p+across);
+        if (flank < 0 || flank === key) continue;
+        let isolated = true;
+        for (let offset = -1; offset <= 1; offset++) {
+          if (sourceKey(p+offset*along-across) !== flank || sourceKey(p+offset*along+across) !== flank) { isolated = false; break; }
+        }
+        if (isolated) return true;
+      }
+      return false;
     }
-    const targets=new Int16Array(faces.length).fill(-1);
-    let fragments=0,pixels=0;
-    for(const face of faces) {
-      const proposal=selected[face.id];
-      if(proposal&&compatible[face.id]) {
-        targets[face.id]=proposal.t<.5?proposal.a:proposal.b;
-        fragments++;
+    for (let p = 0; p < labels.length; p++) {
+      const id = ids[p];
+      if (!members[id]) continue;
+      if (hasSourceSupport(p, id, palette[labels[p]].rgb)) members[id] = null;
+      else members[id].push(p);
+    }
+    if (!members.some(Boolean)) return none;
+
+    const seedRadius = 3, maxRadius = 12, maxWindow = sq(2 * maxRadius + 1);
+    const hasPaints = (colors, wanted) => ((colors & wanted) >>> 0) === wanted;
+    const paintMask = (p, excluded) => labels[p] >= 0 && (!excluded || excluded[ids[p]] < 0) ? (1 << labels[p]) >>> 0 : 0;
+    const wanted = pairs.map(matches => matches.reduce((mask, pair) => (mask | pair.mask) >>> 0, 0));
+    // Opaque windows need no flood fill. A summed-area table locates windows
+    // that contain an alpha barrier, including alpha above the decoder cutoff.
+    const pitch = w + 1;
+    const alphaPrefix = hasTransparency ? new Uint32Array(pitch * (h + 1)) : null;
+    if (alphaPrefix) for (let y = 0; y < h; y++) {
+      let count = 0;
+      for (let x = 0; x < w; x++) {
+        if (data[4*(y*w+x)+3] !== 255) count++;
+        alphaPrefix[(y+1)*pitch+x+1] = alphaPrefix[y*pitch+x+1] + count;
       }
     }
-    if(!fragments)return {pixels,fragments};
-    // Alias a whole component to its dominant endpoint. Splitting its pixels
-    // by raw RGB here would invent new disconnected fragments during recovery.
-    for(let p=0;p<labels.length;p++)if(targets[ids[p]]>=0){labels[p]=targets[ids[p]];pixels++;}
-    for(const [pixel,mixture] of mixtures)if(targets[ids[pixel]]>=0||mixture.paints.some(paint=>targets[ids[paint.seed]]>=0))mixtures.delete(pixel);
-    return {pixels,fragments};
+    const visited = new Uint32Array(maxWindow), queue = new Uint16Array(maxWindow);
+    let stamp = 0;
+    function localPaints(p, radius, excluded, needed) {
+      const x = p % w, y = Math.floor(p/w);
+      const left = Math.max(0, x-radius), right = Math.min(w, x+radius+1);
+      const top = Math.max(0, y-radius), bottom = Math.min(h, y+radius+1);
+      let mask = 0;
+      if (!alphaPrefix || alphaPrefix[bottom*pitch+right] - alphaPrefix[top*pitch+right] -
+          alphaPrefix[bottom*pitch+left] + alphaPrefix[top*pitch+left] === 0) {
+        for (let row = top; row < bottom; row++) {
+          const end = row*w + right;
+          for (let q = row*w + left; q < end; q++) mask |= paintMask(q, excluded);
+          if (hasPaints(mask, needed)) break;
+        }
+      } else {
+        // Only count witnesses in the same four-connected opaque patch of this window.
+        const stride = right-left, length = stride*(bottom-top), start = (y-top)*stride+x-left;
+        let head = 0, tail = 1;
+        stamp++;
+        queue[0] = start; visited[start] = stamp;
+        function visit(slot, q) {
+          if (visited[slot] === stamp || data[4*q+3] !== 255) return;
+          visited[slot] = stamp; queue[tail++] = slot;
+        }
+        while (head < tail) {
+          const slot = queue[head++], col = slot % stride, q = (top+Math.floor(slot/stride))*w+left+col;
+          mask |= paintMask(q, excluded);
+          if (hasPaints(mask, needed)) break;
+          if (col) visit(slot-1, q-1);
+          if (col+1 < stride) visit(slot+1, q+1);
+          if (slot >= stride) visit(slot-stride, q-w);
+          if (slot+stride < length) visit(slot+stride, q+w);
+        }
+      }
+      return (mask & needed) >>> 0;
+    }
+    const near = new Uint32Array(labels.length);
+    function targetFor(face, excluded) {
+      const pixels = members[face.id];
+      let available = 0, common = wanted[face.color], contact = 0;
+      for (const p of pixels) {
+        const x = p % w, y = Math.floor(p/w);
+        if (x && data[4*(p-1)+3] === 255) contact |= paintMask(p-1, excluded);
+        if (x+1 < w && data[4*(p+1)+3] === 255) contact |= paintMask(p+1, excluded);
+        if (y && data[4*(p-w)+3] === 255) contact |= paintMask(p-w, excluded);
+        if (y+1 < h && data[4*(p+w)+3] === 255) contact |= paintMask(p+w, excluded);
+        near[p] = localPaints(p, seedRadius, excluded, wanted[face.color]);
+        available |= near[p];
+        common &= near[p];
+      }
+      let extended = null;
+      for (const pair of pairs[face.color]) {
+        if (!(contact & pair.mask) || !hasPaints(available, pair.mask)) continue;
+        if (!hasPaints(common, pair.mask)) {
+          if (!pixels.some(p => hasPaints(near[p], pair.mask))) continue;
+          if (extended === null) {
+            extended = available >>> 0;
+            for (const p of pixels) {
+              if (!hasPaints(near[p], extended)) extended = (extended & localPaints(p, maxRadius, excluded, extended)) >>> 0;
+              if (!(extended & (extended - 1))) break;
+            }
+          }
+          if (!hasPaints(extended, pair.mask)) continue;
+        }
+        const {A, D, den} = pair;
+        let coverage = 0;
+        for (const p of pixels) {
+          const r = data[4*p]-A[0], g = data[4*p+1]-A[1], b = data[4*p+2]-A[2];
+          const numerator = clamp(r*D[0]+g*D[1]+b*D[2], 0, den), t = numerator / den;
+          if (sq(r-t*D[0]) + sq(g-t*D[1]) + sq(b-t*D[2]) > sourceError) { coverage = -1; break; }
+          coverage += numerator;
+        }
+        // Integer coverage retains exact half-and-half ties in either scan order.
+        const total = face.size * den;
+        if (coverage < 0 || 2*coverage === total) continue;
+        const target = 2*coverage < total ? pair.a : pair.b;
+        if (contact & (1 << target)) return target;
+      }
+      return -1;
+    }
+    const proposed = new Int16Array(faces.length).fill(-1), targets = new Int16Array(faces.length).fill(-1);
+    for (const face of faces) if (members[face.id]) proposed[face.id] = targetFor(face, null);
+    // A paint proposed for replacement cannot certify its neighbor's replacement.
+    // Reconsider all source-valid alternatives against the frozen survivor set.
+    let fragments = 0, pixels = 0;
+    for (const face of faces) if (proposed[face.id] >= 0) {
+      const target = targetFor(face, proposed);
+      if (target < 0) continue;
+      targets[face.id] = target;
+      fragments++;
+      pixels += face.size;
+    }
+    if (!fragments) return none;
+    for (let p = 0; p < labels.length; p++) if (targets[ids[p]] >= 0) labels[p] = targets[ids[p]];
+    for (const [p, mixture] of mixtures) {
+      if (targets[ids[p]] >= 0 || mixture.paints.some(paint => targets[ids[paint.seed]] >= 0)) mixtures.delete(p);
+    }
+    return {pixels, fragments};
   }
-  function components(labels,w,h) {
+  function components(labels,w,h,limit=Infinity) {
     const n=w*h,ids=new Int32Array(n).fill(-1),queue=new Int32Array(n),list=[];
+    let count=0;
     for(let p=0;p<n;p++)if(ids[p]<0) {
-      const id=list.length,color=labels[p];let head=0,tail=1;queue[0]=p;ids[p]=id;
-      let sx=0,sy=0,touch=false;
+      const id=count++,color=labels[p];let head=0,tail=1;queue[0]=p;ids[p]=id;
+      let touch=false;
       while(head<tail) {
-        const q=queue[head++],x=q%w,y=Math.floor(q/w);sx+=x+.5;sy+=y+.5;
+        const q=queue[head++],x=q%w,y=Math.floor(q/w);
         if(!x||!y||x===w-1||y===h-1)touch=true;
         const add=r=>{if(ids[r]<0&&labels[r]===color){ids[r]=id;queue[tail++]=r;}};
         if(x)add(q-1);if(x+1<w)add(q+1);if(y)add(q-w);if(y+1<h)add(q+w);
       }
-      list.push({id,color,size:tail,touch,seed:p,cx:sx/tail,cy:sy/tail});
+      // The final capacity check still reports the exact component count, but
+      // does not retain millions of descriptors for an input it will reject.
+      if(id<limit)list.push({id,color,size:tail,touch,seed:p});
     }
-    return {ids,list};
+    return {ids,list,count};
   }
-  function removeSpeckles(labels,w,h,minArea,palette,preserveDetails,mixtures) {
+  function removeSpeckles(labels,w,h,minArea,palette,preserveDetails,mixtures,partition=null) {
     let removed=0;
-    if(minArea<=1)return removed;
+    if(minArea<=1)return {removed,partition};
     for(let pass=0;pass<3;pass++) {
-      const {ids,list}=components(labels,w,h),adj=new Map();
+      partition||=components(labels,w,h);
+      const {ids,list}=partition,adj=new Map();
       const extent=new Map();
       if(preserveDetails)for(let p=0;p<labels.length;p++) {
         const c=list[ids[p]];if(c.color<0||c.size>=minArea)continue;
@@ -990,40 +1175,69 @@ function createTracer() {
           if(!recipient)recipients.set(color,{id:b,edges});
           else {
             recipient.edges+=edges;
-            if(list[b].size>list[recipient.id].size||list[b].size===list[recipient.id].size&&b<recipient.id)recipient.id=b;
+            const previous=recipient.id,stationary=!adj.has(b),previousStationary=!adj.has(previous);
+            if(list[b].size>list[previous].size||list[b].size===list[previous].size&&
+              (stationary&&!previousStationary||stationary===previousStationary&&b<previous))recipient.id=b;
           }
         }
         for(const [color,{id:b,edges}] of recipients) {
           // Replacing by a paint joins every adjacent component of that paint.
           // Count its complete boundary support before choosing one uphill
           // component to anchor the acyclic replacement graph.
-          if(list[b].size<list[a].size||(list[b].size===list[a].size&&b>a))continue;
+          // A stationary recipient cannot complete a cycle, even when it has
+          // the same area and a later scan ID. Movable peers keep their rank.
+          if(list[b].size<list[a].size||(list[b].size===list[a].size&&adj.has(b)&&b>a))continue;
           const delta=color<0?1:cd(palette[list[a].color].lab,palette[color].lab);
           const score=edges/(1+delta*2);if(score>best){winner=b;best=score;}
         }
         if(winner>=0)replace.set(a,winner);
       }
       if(!replace.size)break;
-      const target=a=>{let k=0;while(replace.has(a)&&k++<list.length)a=replace.get(a);return list[a].color;};
-      for(let p=0;p<labels.length;p++)if(replace.has(ids[p])){labels[p]=target(ids[p]);removed++;}
+      const targets=new Int16Array(list.length).fill(-2),path=[];
+      for(const first of replace.keys()) {
+        let id=first;path.length=0;
+        while(targets[id]===-2&&replace.has(id)){path.push(id);id=replace.get(id);}
+        const color=targets[id]===-2?list[id].color:targets[id];targets[id]=color;
+        for(const member of path)targets[member]=color;
+      }
+      let changed=0;
+      for(let p=0;p<labels.length;p++) {
+        const color=targets[ids[p]];
+        if(color!==-2&&labels[p]!==color){labels[p]=color;changed++;}
+      }
+      if(!changed)break;
+      removed+=changed;
       // Coverage records locate paint sides using seeds from before cleanup.
       // Reuse this pass's component labels to discard changed pixels and seeds.
       for(const [pixel,mixture] of mixtures)if(labels[pixel]!==list[ids[pixel]].color||mixture.paints.some(paint=>labels[paint.seed]!==list[ids[paint.seed]].color))mixtures.delete(pixel);
+      partition=null;
     }
-    return removed;
+    return {removed,partition};
   }
   function graphOf(ids,w,h,faces) {
+    const edgeLimit=450000;
+    const boundaryError=()=>Error('Too many boundaries. Increase noise cleanup, reduce colors, or reduce the working size.');
+    // Dense inputs must exceed the budget before allocating a large rejected
+    // graph. Smaller rasters cannot reach this limit and need no extra scan.
+    if(2*w*h+w+h>edgeLimit) {
+      let count=2*(w+h);
+      if(count>edgeLimit)throw boundaryError();
+      for(let y=0;y<h;y++)for(let x=0;x<w;x++) {
+        const p=y*w+x;
+        if(x&&ids[p]!==ids[p-1])count++;
+        if(y&&ids[p]!==ids[p-w])count++;
+        if(count>edgeLimit)throw boundaryError();
+      }
+    }
     const nodes=new Map(),edges=[];
     const node=(x,y)=>{const id=y*(w+1)+x;let n=nodes.get(id);if(!n){n={id,x,y,original:point(x,y),p:point(x,y),out:[]};nodes.set(id,n);}return n;};
     const add=(x1,y1,x2,y2,right,left)=>{
       if(right===left)return;
-      if(edges.length>=450000)throw Error('Too many boundaries. Increase noise cleanup, reduce colors, or reduce the working size.');
       const a=node(x1,y1),b=node(x2,y2),id=edges.length;
-      const e={id,a,b,right,left};edges.push(e);a.out.push(id*2);b.out.push(id*2+1);
+      const e={a,b,right,left};edges.push(e);a.out.push(id*2);b.out.push(id*2+1);
     };
     for(let y=0;y<=h;y++)for(let x=0;x<w;x++)add(x,y,x+1,y,y<h?ids[y*w+x]:-1,y?ids[(y-1)*w+x]:-1);
     for(let x=0;x<=w;x++)for(let y=0;y<h;y++)add(x,y,x,y+1,x?ids[y*w+x-1]:-1,x<w?ids[y*w+x]:-1);
-    if(edges.length>450000)throw Error('Too many boundaries. Increase noise cleanup, reduce colors, or reduce the working size.');
     const start=h=>h&1?edges[h>>1].b:edges[h>>1].a;
     const end=h=>h&1?edges[h>>1].a:edges[h>>1].b;
     const right=h=>h&1?edges[h>>1].left:edges[h>>1].right;
@@ -1065,7 +1279,7 @@ function createTracer() {
     for(const c of chains){endpoints.set(c.a.id,c.a);endpoints.set(c.b.id,c.b);}
     return {nodes:endpoints,edgeCount:edges.length,chains,loops,w,h};
   }
-  function sampleBoundaries(g,rgb,faces,palette,alpha,mixtures=new Map(),sourceData=null,componentIds=null) {
+  function sampleBoundaries(g,rgb,faces,palette,alpha,mixtures=new Map(),sourceData=null,componentIds=null,rgbStride=3) {
     // The integer-grid contour determines topology, not the curve's control
     // points. Locate the half-coverage crossing between adjacent pixel centers.
     // Initial consecutive samples lie in a common dual-grid cell. Source-based
@@ -1077,14 +1291,18 @@ function createTracer() {
       const transparent=cr<0||cl<0;
       if(cr===cl) {c.samples=c.raw;continue;}
       const R=cr<0?[0,0,0]:palette[cr].rgb,L=cl<0?[0,0,0]:palette[cl].rgb,D=R.map((v,i)=>v-L[i]),den=D.reduce((s,v)=>s+v*v,0);
+      const compatibleMix=p=>{
+        const mix=transparent?null:mixtures.get(p);
+        return mix&&mix.paints.some(q=>q.color===cr)&&mix.paints.some(q=>q.color===cl)?mix:null;
+      };
       const samples=[];let mixedSamples=0;
       for(let i=1;i<c.raw.length;i++) {
         const a=c.raw[i-1],b=c.raw[i],mx=(a.x+b.x)/2,my=(a.y+b.y)/2,nx=a.y-b.y,ny=b.x-a.x;
         const r=Math.floor(my+.5*ny)*g.w+Math.floor(mx+.5*nx),l=Math.floor(my-.5*ny)*g.w+Math.floor(mx-.5*nx);
-        const coverage=p=>{
+        const rightMix=compatibleMix(r),leftMix=compatibleMix(l);
+        const coverage=(p,mix)=>{
           if(transparent)return cr<0?1-alpha[p]/255:alpha[p]/255;
-          const mix=mixtures.get(p);
-          if(mix&&mix.paints.some(q=>q.color===cr)&&mix.paints.some(q=>q.color===cl)) {
+          if(mix) {
             let value=0;
             for(const q of mix.paints) {
               // The third paint can lie beyond a narrow outline on either side
@@ -1095,10 +1313,11 @@ function createTracer() {
             }
             return value;
           }
-          return D.reduce((s,v,j)=>s+(rgb[3*p+j]-L[j])*v,0)/den;
+          return D.reduce((s,v,j)=>s+(rgb[rgbStride*p+j]-L[j])*v,0)/den;
         };
-        const ar=coverage(r),al=coverage(l);
-        if(ar>.025&&ar<.975||al>.025&&al<.975)mixedSamples++;
+        const ar=coverage(r,rightMix),al=coverage(l,leftMix);
+        const fractional=ar>.025&&ar<.975||al>.025&&al<.975;
+        if(fractional)mixedSamples++;
         // Bad unmixing or a multi-color junction must not move a crossing out
         // of its cell. Those ambiguous cases stay on the integer-grid border.
         let t=ar>al+.05?clamp((.5-al)/(ar-al),.02,.98):.5;
@@ -1108,14 +1327,15 @@ function createTracer() {
         // edge without the systematic bias of interpolating two pixel centers.
         // Alpha supplies the coverage at transparent edges; RGB there is not
         // interpreted as a mixture with an imaginary black background.
-        if(ar>al+.05) {
+        if(fractional&&ar>al+.05) {
           const pa=sampleOffset(c.raw,i-1,-3,c.freeLoop),pb=sampleOffset(c.raw,i,3,c.freeLoop),tangent=unit(pb.x-pa.x,pb.y-pa.y);
           let normal={x:-tangent.y,y:tangent.x},alignment=normal.x*nx+normal.y*ny;
           if(alignment<0){normal={x:-normal.x,y:-normal.y};alignment=-alignment;}
           let sum=0,weight=0;
           const incoming=unit(mx-pa.x,my-pa.y),outgoing=unit(pb.x-mx,pb.y-my);
-          if(alignment>.38&&incoming.x*outgoing.x+incoming.y*outgoing.y>.86)for(const [p,a,offset] of [[r,ar,.5],[l,al,-.5]])if(a>.025&&a<.975) {
-            const residual=transparent?0:mixtures.has(p)?mixtures.get(p).residual:D.reduce((s,v,j)=>s+sq(rgb[3*p+j]-L[j]-a*v),0);
+          if(alignment>.38&&incoming.x*outgoing.x+incoming.y*outgoing.y>.86)for(const [p,a,offset,mix] of [[r,ar,.5,rightMix],[l,al,-.5,leftMix]])if(a>.025&&a<.975) {
+            // Coverage and confidence must describe the same boundary paints.
+            const residual=transparent?0:mix?mix.residual:D.reduce((s,v,j)=>s+sq(rgb[rgbStride*p+j]-L[j]-a*v),0);
             if(residual>3*sq(Math.max(9,g.noise||0)*1.6))continue;
             const candidate=offset-boxCoverageDistance(a,Math.abs(normal.x),Math.abs(normal.y))/alignment;
             const wt=a*(1-a);sum+=wt*candidate;weight+=wt;
@@ -1137,7 +1357,6 @@ function createTracer() {
   }
   function recoverShortJunctionSamples(g,faces) {
     const border=faces.filter(f=>f.touch&&f.color>=0).sort((a,b)=>b.size-a.size)[0];
-    if(!border)return;
     const incident=new Map();
     for(const c of g.chains)if(!c.freeLoop)for(const node of new Set([c.a,c.b])) {
       if(!incident.has(node.id))incident.set(node.id,[]);
@@ -1168,14 +1387,19 @@ function createTracer() {
     // Near-coincident incident observations cannot reliably separate their
     // endpoint tangents. A later topology repair can use the lattice sectors.
 
+    const firstCrossings=new Map();
     for(const node of g.nodes.values()) {
+      if(node.out.length<3)continue;
       const observations=[];
       for(const c of incident.get(node.id)||[]) {
         if(c.a===node)observations.push(crossing(c.id*2,true));
         if(c.b===node)observations.push(crossing(c.id*2,false));
       }
+      firstCrossings.set(node.id,observations);
       node.crowdedCoverage=observations.some((p,i)=>observations.slice(i+1).some(q=>dist(p,q)<.1));
     }
+    // Crossing proximity also guides topology repair inside a transparent frame.
+    if(!border)return;
     const positions=new Map();
     for(const face of faces)for(const ring of g.loops[face.id]) {
       if(ring.length<2)continue;
@@ -1203,11 +1427,14 @@ function createTracer() {
 
         if(binary&&(g.noise<=0||!hasNearbyCoverage(node)))continue;
         if(!binary&&corners.some(p=>dist(p,node.original)<2))continue;
-        if(hasSupportedJunctionCorner(g,{c,start:h%2===0},{c:before,start:previous%2!==0},node))continue;
+        if(hasSupportedJunctionCorner(g,{c,start:h%2===0},{c:before,start:previous%2!==0},node,face.id))continue;
         const a=crossing(previous,false),b=crossing(h,true),extent=dist(a,b);
         if(extent<=EPS||extent>2)continue;
-        const p=project(node.original,a,b).q,shift=dist(p,node.original);
-        if(shift>.85||shift<.02)continue;
+        const projection=project(node.original,a,b);
+        if(projection.d>.85||projection.d<.02)continue;
+        // Snapping a projected endpoint onto any incident crossing erases its terminal link.
+        const p=point(projection.q.x,projection.q.y);
+        if(firstCrossings.get(node.id).some(q=>same(p,q)))continue;
         let score=Infinity;
         if(face.color!==border.color) {
           const aPoints=junctionContourSamples(g,{c,start:h%2===0},face.id,node.original);
@@ -1221,7 +1448,7 @@ function createTracer() {
 
           if(score<(binary?.5:.8)-EPS)continue;
         }
-        if(!positions.has(node.id)||score>positions.get(node.id).score)positions.set(node.id,{p:point(p.x,p.y),score});
+        if(!positions.has(node.id)||score>positions.get(node.id).score)positions.set(node.id,{p,score});
       }
     }
     for(const [id,{p}] of positions) {
@@ -1266,11 +1493,13 @@ function createTracer() {
     // interface that retains one original face on the same side for the whole
     // route. A low-contrast shade cut, a turn, or an ambiguous continuation
     // retains the ordinary local reconstruction.
+    // Route screening uses lattice geometry; withheld RGB observations must
+    // not also choose the training region through their sampled positions.
     const sourceRays=entry=>{
       const route=[entry],seen=new Set([entry.c.id]);
       let length=0,current=entry,sharedSide=null;
       for(let step=0;step<4;step++) {
-        const points=current.c.samples;
+        const points=current.c.raw;
         for(let i=1;i<points.length&&length<26;i++)length+=dist(points[i-1],points[i]);
         if(length>=26)break;
         const end=current.start?current.c.b:current.c.a;
@@ -1281,7 +1510,7 @@ function createTracer() {
           return R&&L&&R.reduce((sum,value,c)=>sum+sq(value-L[c]),0)>=sq(80);
         });
         if(choices.length!==1)break;
-        const next=choices[0],nextPoints=next.c.samples;
+        const next=choices[0],nextPoints=next.c.raw;
         sharedSide??=next.left===entry.left?'left':'right';
         const before=sampleOffset(points,current.start?points.length-1:0,current.start?-3:3,false);
         const after=sampleOffset(nextPoints,next.start?0:nextPoints.length-1,next.start?3:-3,false);
@@ -1303,19 +1532,16 @@ function createTracer() {
       }
       return out;
     };
-    const wedge=(x,y,px,py,a,b)=>{
-      let span=b-a;while(span<0)span+=TAU;while(span>=TAU)span-=TAU;
-      const complement=span>Math.PI;
-      if(complement)[a,b]=[b,a];
+    const wedge=(x,y,px,py,{a,b,complement})=>{
       let poly=[{x:x-px,y:y-py},{x:x+1-px,y:y-py},{x:x+1-px,y:y+1-py},{x:x-px,y:y+1-py}];
-      poly=clip(poly,-Math.sin(a),Math.cos(a),0);
-      poly=clip(poly,Math.sin(b),-Math.cos(b),0);
+      poly=clip(poly,a.nx,a.ny,0);
+      poly=clip(poly,-b.nx,-b.ny,0);
       let value=0;
       for(let i=0;i<poly.length;i++){const p=poly[i],q=poly[(i+1)%poly.length];value+=p.x*q.y-p.y*q.x;}
       value=Math.abs(value)/2;
       return complement?1-value:value;
     };
-    const rayPixels=(entry,near,far)=>{
+    const rayPixels=(entry,near,far,excluded=null)=>{
       const seen=new Set(),pixels=[];
       const last=entry.route[entry.route.length-1];
       for(const part of entry.route) {
@@ -1332,12 +1558,14 @@ function createTracer() {
             const px=Math.floor(x+sign*(a.y-b.y)),py=Math.floor(y+sign*(b.x-a.x)),p=py*g.w+px;
             if(seen.has(p))continue;seen.add(p);
             if(data[4*p+3]!==255||(ids[p]!==part.left&&ids[p]!==part.right))return null;
-            pixels.push({x:px+.5,y:py+.5,rgb:[data[4*p],data[4*p+1],data[4*p+2]],paint});
+            if(excluded?.has(p))continue;
+            pixels.push({id:p,x:px+.5,y:py+.5,rgb:[data[4*p],data[4*p+1],data[4*p+2]],paint});
           }
         }
       }
       return pixels;
     };
+    const proposals=[];
     for(const entries of incident.values()) {
       if(entries.length!==3)continue;
       const node=entries[0].node,faceIds=[...new Set(entries.flatMap(e=>[e.right,e.left]))];
@@ -1348,53 +1576,56 @@ function createTracer() {
       if(!faceIds.some(id=>faces[id].size/Math.max(1,boundaryEdges[id])<=3))continue;
       let supported=true;
       for(const e of entries) {
-        e.points=e.start?e.c.samples:e.c.samples.slice().reverse();
+        const samples=e.c.samples;
         // Match the local two-pixel source stencil. A farther ray sample can
         // already lie past the bend of a short, genuine shade termination.
-        const q=sampleOffset(e.points,0,2,false),direction=unit(q.x-node.x,q.y-node.y);
+        const q=sampleOffset(samples,e.start?0:samples.length-1,e.start?2:-2,false),direction=unit(q.x-node.x,q.y-node.y);
         if(dist(q,node.original)<1.5){supported=false;break;}
         e.rayPoint=q;
+        e.angle=Math.atan2(direction.y,direction.x);
+        e.support=null;
         const R=palette[faces[e.right].color].rgb,L=palette[faces[e.left].color].rgb;
         e.contrast=Math.sqrt(R.reduce((sum,v,j)=>sum+sq(v-L[j]),0));
-        e.route=e.contrast>=80?sourceRays(e):[e];
+        if(e.contrast<80)continue;
+        e.route=sourceRays(e);
         const supportPoints=[];
         for(let k=0;k<e.route.length;k++) {
           const part=e.route[k],points=part.c.samples;
           for(let j=0;j<points.length;j++) {
             const q=points[part.start?j:points.length-1-j];
-            if(dist(q,node.original)>8)break;
+            const d=dist(q,node.original);
+            if(d>8)break;
+            if(d<1.75)continue;
             if(k&&dist(q,part.node.original)<1.75)continue;
             if(k<e.route.length-1&&dist(q,(part.start?part.c.b:part.c.a).original)<1.75)continue;
             supportPoints.push(q);
           }
         }
-        e.angle=Math.atan2(direction.y,direction.x);
-        e.support=null;
-        for(const radius of [4,6,8]) {
-          const p=[];
-          for(const q of supportPoints){const d=dist(q,node.original);if(d>radius)break;if(d>=1.75)p.push(q);}
-          if(p.length<4||dist(p[0],p[p.length-1])<2)continue;
-          const fit=fitLineTLS(p);
-          if(fit.rms<=.1&&fit.max<=.2)e.support={...fit,radius};
-        }
+        if(supportPoints.length<4||dist(supportPoints[0],supportPoints[supportPoints.length-1])<2)continue;
+        const fit=fitLineTLS(supportPoints);
+        if(fit.rms<=.1&&fit.max<=.2)e.support=fit;
       }
       if(!supported)continue;
-      const supports=entries.filter(e=>e.support?.radius===8&&e.contrast>=80).sort((a,b)=>b.contrast-a.contrast);
+      const supports=entries.filter(e=>e.support).sort((a,b)=>b.contrast-a.contrast);
       if(supports.length<2)continue;
-      for(const e of entries)if(!supports.includes(e))e.support=null;
       // The first eight pixels propose directions only. Refine supported rays
       // from original two-paint area coverage farther from the junction, where
       // the third paint cannot bias a pairwise mixture. Off-mixture RGB rejects
       // the model; source samples beyond sixteen pixels remain withheld.
+      const fitPixels=new Set();
       for(const e of supports) {
         const pixels=rayPixels(e,3,16);
         if(!pixels){supported=false;break;}
         const mixed=[];
         for(const p of pixels) {
+          fitPixels.add(p.id);
           const {L,D,den}=p.paint;
           const coverage=D.reduce((sum,v,j)=>sum+(p.rgb[j]-L[j])*v,0)/den;
+          // Every observation must lie near the finite segment, including pure
+          // endpoints that supply no mixed-coverage point to the line fit.
+          const nearest=clamp(coverage,0,1);
+          if(D.reduce((sum,v,j)=>sum+sq(p.rgb[j]-L[j]-nearest*v),0)>9){supported=false;break;}
           if(coverage<=.01||coverage>=.99)continue;
-          if(D.reduce((sum,v,j)=>sum+sq(p.rgb[j]-L[j]-coverage*v),0)>9){supported=false;break;}
           mixed.push({...p,coverage});
         }
         if(!supported||mixed.length<4||dist(mixed[0],mixed[mixed.length-1])<3){supported=false;break;}
@@ -1403,7 +1634,7 @@ function createTracer() {
           const sign=Math.cos(e.angle)*e.support.dx+Math.sin(e.angle)*e.support.dy<0?-1:1;
           const nx=-sign*e.support.dy,ny=sign*e.support.dx;
           const points=mixed.map(p=>{const d=boxCoverageDistance(p.coverage,Math.abs(nx),Math.abs(ny));return {x:p.x-nx*d,y:p.y-ny*d};});
-          e.support={...fitLineTLS(points),radius:8};
+          e.support=fitLineTLS(points);
         }
         if(e.support.rms>.1||e.support.max>.2||Math.abs(e.support.dx*original.dy-e.support.dy*original.dx)>.12){supported=false;break;}
         const sign=Math.cos(e.angle)*e.support.dx+Math.sin(e.angle)*e.support.dy<0?-1:1;
@@ -1411,14 +1642,21 @@ function createTracer() {
       }
       if(!supported)continue;
       let normal=null,fixed=null;
-      const [a,b]=supports,turn=Math.sin(a.angle-b.angle),dot=Math.cos(a.angle-b.angle);
+      // Among independent directions the largest determinant gives the
+      // best-conditioned intersection. Keep the contrast order for ties.
+      let [a,b]=supports;
+      let independence=Math.abs(Math.sin(a.angle-b.angle));
+      for(let i=0;i<supports.length;i++)for(let j=i+1;j<supports.length;j++) {
+        const u=supports[i],v=supports[j],candidate=Math.abs(Math.sin(u.angle-v.angle));
+        if(candidate>.35&&candidate>independence){a=u;b=v;independence=candidate;}
+      }
       // Two independent supports identify their intersection. Opposite nearly
       // parallel supports identify only the common contour's normal position:
       // preserve the tangential paint-cut position even for well-separated RGB.
       // A curved third branch otherwise lets an accurate white edge conceal a
       // displaced shade termination. Near-collinear paint RGB adds no freedom.
-      if(Math.abs(turn)>.35)fixed=intersection(a.support,b.support);
-      else if(dot<-.98)normal=unit(-Math.sin(a.angle)+Math.sin(b.angle),Math.cos(a.angle)-Math.cos(b.angle));
+      if(independence>.35)fixed=intersection(a.support,b.support);
+      else if(Math.cos(a.angle-b.angle)<-.98)normal=unit(-Math.sin(a.angle)+Math.sin(b.angle),Math.cos(a.angle)-Math.cos(b.angle));
       else continue;
       if(fixed&&dist(fixed,node.original)>1.25)continue;
       entries.sort((a,b)=>a.angle-b.angle);
@@ -1433,17 +1671,29 @@ function createTracer() {
       const paint=entries.map(e=>palette[faces[e.right].color].rgb);
       const at=p=>[p.x,p.y,...entries.map(e=>e.support?e.angle:Math.atan2(e.rayPoint.y-p.y,e.rayPoint.x-p.x))];
       const initial=at(node.original);
+      const rasterErrors=new Map();
       const rasterError=v=>{
+        // For this node, at() determines all three angles from the position.
+        const key=v[0]+','+v[1],cached=rasterErrors.get(key);
+        if(cached!==undefined)return cached;
+        const normals=entries.map((_,i)=>({nx:-Math.sin(v[i+2]),ny:Math.cos(v[i+2])}));
+        const sectors=normals.map((a,i)=>{
+          const j=(i+1)%3,b=normals[j];
+          let span=v[j+2]-v[i+2];while(span<0)span+=TAU;while(span>=TAU)span-=TAU;
+          return span>Math.PI?{a:b,b:a,complement:true}:{a,b,complement:false};
+        });
         let error=0;
         for(const p of pixels) {
           const predicted=[0,0,0];
           for(let i=0;i<3;i++) {
-            const weight=wedge(p.x,p.y,v[0],v[1],v[i+2],v[(i+1)%3+2]);
+            const weight=wedge(p.x,p.y,v[0],v[1],sectors[i]);
             for(let j=0;j<3;j++)predicted[j]+=weight*paint[i][j];
           }
           for(let j=0;j<3;j++)error+=sq(predicted[j]-p.rgb[j]);
         }
-        return error/(pixels.length*3);
+        error/=pixels.length*3;
+        rasterErrors.set(key,error);
+        return error;
       };
       const loss=v=>{
         if(Math.hypot(v[0]-node.x,v[1]-node.y)>1.25)return Infinity;
@@ -1483,12 +1733,14 @@ function createTracer() {
       // separate source improvement and small absolute source residual as well.
       if(!Number.isFinite(error)||sourceError>9||sourceError>originalRasterError*.65||error>originalError*.65||dist(position,node.original)<.04)continue;
       if(supports.some(e=>Math.abs(-(position.x-e.support.x)*e.support.dy+(position.y-e.support.y)*e.support.dx)>.15))continue;
-      // Pixels farther down the two supported rays were withheld from the
+      // Pixels farther down each supported ray were withheld from the
       // junction fit. Their original RGB must independently support the same
       // square-pixel coverage model before it can replace lattice evidence.
       for(let i=0;i<entries.length;i++) {
-        const e=entries[i];if(e.support?.radius!==8)continue;
-        const pixels=rayPixels(e,16,24);if(!pixels){supported=false;break;}
+        const e=entries[i];if(!e.support)continue;
+        // Neighboring lattice edges on either side of radius 16 can touch the
+        // same pixel. Count only RGB observations withheld across the whole node.
+        const pixels=rayPixels(e,16,24,fitPixels);if(!pixels){supported=false;break;}
         const nx=-Math.sin(value[i+2]),ny=Math.cos(value[i+2]);
         const errors=new Map();
         for(const p of pixels) {
@@ -1506,28 +1758,52 @@ function createTracer() {
       if(!supported)continue;
       const edits=[];
       for(let i=0;i<entries.length;i++) {
-        const e=entries[i],dx=Math.cos(value[i+2]),dy=Math.sin(value[i+2]),points=e.points.slice(),remove=new Set();
-        points[0]=position;
+        const e=entries[i],dx=Math.cos(value[i+2]),dy=Math.sin(value[i+2]);
+        const samples=e.c.samples,last=samples.length-1,changes=new Map([[e.start?0:last,position]]);
         // Only independently supported straight rays can replace their nearby
         // coverage samples. Keep the third branch's interior evidence, including
         // curved paint cuts, while updating its one shared endpoint.
-        for(let j=1;e.support&&j<points.length-1&&dist(e.points[j],node.original)<2.25;j++) {
-          const q=e.points[j],t=(q.x-position.x)*dx+(q.y-position.y)*dy;
-          if(t<=.02){remove.add(j);continue;}
+        for(let step=1;e.support&&step<last;step++) {
+          const j=e.start?step:last-step,q=samples[j];
+          if(dist(q,node.original)>=2.25)break;
+          const t=(q.x-position.x)*dx+(q.y-position.y)*dy;
+          if(t<=.02){changes.set(j,null);continue;}
           const projected=point(position.x+t*dx,position.y+t*dy);
           if(dist(q,projected)>.85){supported=false;break;}
-          points[j]=projected;
+          changes.set(j,projected);
         }
         if(!supported)break;
-        edits.push({e,points:points.filter((_,j)=>!remove.has(j))});
+        edits.push({e,changes});
       }
-      if(!supported)continue;
+      if(supported)proposals.push({node,position,edits,extendedSupport});
+    }
+    // Every node observes the original crossings, including short chains it
+    // shares with another junction. Commit accepted endpoint edits together.
+    const chainChanges=new Map();
+    for(const {node,position,edits,extendedSupport} of proposals) {
       node.evidence=position;
-      for(const {e,points} of edits) {
-        if(!e.support)e.c[e.start?'junctionOriginalA':'junctionOriginalB']=e.points[0];
-        else if(extendedSupport)e.c[e.start?'junctionTangentA':'junctionTangentB']={x:Math.cos(e.angle)*(e.start?1:-1),y:Math.sin(e.angle)*(e.start?1:-1)};
-        e.c.samples=e.start?points:points.reverse();
+      for(const {e,changes} of edits) {
+        const c=e.c;
+        if(!e.support)c[e.start?'junctionOriginalA':'junctionOriginalB']=c.samples[e.start?0:c.samples.length-1];
+        else if(extendedSupport)c[e.start?'junctionTangentA':'junctionTangentB']={x:Math.cos(e.angle)*(e.start?1:-1),y:Math.sin(e.angle)*(e.start?1:-1)};
+        if(!chainChanges.has(c)){chainChanges.set(c,changes);continue;}
+        const combined=chainChanges.get(c);
+        for(const [index,p] of changes) {
+          if(!combined.has(index)){combined.set(index,p);continue;}
+          const other=combined.get(index);
+          // On a short chain both ends can project the same interior sample.
+          // Use its source crossing when the two projections or removals differ.
+          if(p!==other&&!(p&&other&&same(p,other)))combined.set(index,c.samples[index]);
+        }
       }
+    }
+    for(const [c,changes] of chainChanges) {
+      const samples=[];
+      for(let i=0;i<c.samples.length;i++) {
+        const p=changes.has(i)?changes.get(i):c.samples[i];
+        if(p)samples.push(p);
+      }
+      c.samples=samples;
     }
   }
   function boxCoverageDistance(coverage,a,b) {
@@ -1550,16 +1826,21 @@ function createTracer() {
 
   function ringPoints(ring,chains,key='raw') {
     const out=[];
-    for(const he of ring){let p=chains[he>>1][key];if(he&1)p=p.slice().reverse();for(let i=0;i<p.length-1;i++)out.push(p[i]);}
+    for(const he of ring) {
+      const p=chains[he>>1][key],last=p.length-1;
+      for(let i=0;i<last;i++)out.push(p[he&1?last-i:i]);
+    }
     if(out.length)out.push(out[0]);return out;
   }
-  function rdpIndices(p,tol) {
-    const keep=new Uint8Array(p.length);keep[0]=keep[p.length-1]=1;
-    const stack=[[0,p.length-1]];
+  function rdpIndices(p,tol,first=0,last=p.length-1) {
+    const keep=new Uint8Array(last-first+1);keep[0]=keep[keep.length-1]=1;
+    const stack=[[first,last]];
     while(stack.length){const [a,b]=stack.pop();let md=tol,k=-1;
       for(let i=a+1;i<b;i++){const d=segmentDistance(p[i],p[a],p[b]);if(d>md){md=d;k=i;}}
-      if(k>=0){keep[k]=1;stack.push([a,k],[k,b]);}}
-    return [...keep.keys()].filter(i=>keep[i]);
+      if(k>=0){keep[k-first]=1;stack.push([a,k],[k,b]);}}
+    const indices=[];
+    for(let i=0;i<keep.length;i++)if(keep[i])indices.push(first+i);
+    return indices;
   }
   function fitLineTLS(p,anchor=null) {
     let x=0,y=0;for(const q of p){x+=q.x;y+=q.y;}x/=p.length;y/=p.length;
@@ -1578,14 +1859,23 @@ function createTracer() {
     return point(a.x+t*a.dx,a.y+t*a.dy);
   }
   const polylineTrees=new WeakMap();
+  function pointBounds(p,lo=0,hi=p.length-1) {
+    let minX=Infinity,minY=Infinity,maxX=-Infinity,maxY=-Infinity;
+    for(let i=lo;i<=hi;i++) {
+      const {x,y}=p[i];
+      minX=Math.min(minX,x);maxX=Math.max(maxX,x);
+      minY=Math.min(minY,y);maxY=Math.max(maxY,y);
+    }
+    return {minX,minY,maxX,maxY};
+  }
   function polylineTree(p) {
     let root=polylineTrees.get(p);
     if(!root) {
       const build=(lo,hi)=>{
-        let minX=Infinity,minY=Infinity,maxX=-Infinity,maxY=-Infinity;
-        for(let i=lo;i<=hi;i++){minX=Math.min(minX,p[i].x);minY=Math.min(minY,p[i].y);maxX=Math.max(maxX,p[i].x);maxY=Math.max(maxY,p[i].y);}
-        const node={lo,hi,minX,minY,maxX,maxY};
-        if(hi-lo>8){const mid=(lo+hi)>>1;node.left=build(lo,mid);node.right=build(mid,hi);}return node;
+        if(hi-lo<=8)return {lo,hi,...pointBounds(p,lo,hi)};
+        const mid=(lo+hi)>>1,left=build(lo,mid),right=build(mid,hi);
+        return {lo,hi,left,right,minX:Math.min(left.minX,right.minX),minY:Math.min(left.minY,right.minY),
+          maxX:Math.max(left.maxX,right.maxX),maxY:Math.max(left.maxY,right.maxY)};
       };
       root=build(0,p.length-1);polylineTrees.set(p,root);
     }
@@ -1606,32 +1896,35 @@ function createTracer() {
     }
     const root=polylineTree(p);
     let best=Infinity,bestIndex=Infinity;
-    const distance=n=>sq(Math.max(n.minX-q.x,0,q.x-n.maxX))+sq(Math.max(n.minY-q.y,0,q.y-n.maxY));
-    const visit=n=>{
-      if(distance(n)>best)return;
+    // Match the linear scan's distance units and first segment on equal distances.
+    const distance=n=>Math.sqrt(sq(Math.max(n.minX-q.x,0,q.x-n.maxX))+sq(Math.max(n.minY-q.y,0,q.y-n.maxY)));
+    const visit=(n,lower)=>{
+      if(lower>best)return;
       if(!n.left) {
         for(let i=n.lo+1;i<=n.hi;i++) {
-          const d=segmentDistance(q,p[i-1],p[i],hit),d2=d*d;
-          if(d2<best||(pointOut&&d2===best&&i-1<bestIndex)) {
-            best=d2;bestIndex=i-1;
+          const d=segmentDistance(q,p[i-1],p[i],hit);
+          if(d<best||(pointOut&&d===best&&i-1<bestIndex)) {
+            best=d;bestIndex=i-1;
             if(pointOut){pointOut.x=hit.q.x;pointOut.y=hit.q.y;}
           }
         }
         return;
       }
-      let a=n.left,b=n.right;if(distance(a)>distance(b))[a,b]=[b,a];visit(a);visit(b);
+      const left=distance(n.left),right=distance(n.right);
+      if(left<=right){visit(n.left,left);visit(n.right,right);}
+      else {visit(n.right,right);visit(n.left,left);}
     };
-    visit(root);return Math.sqrt(best);
+    visit(root,0);return best;
   }
   function bidirectionalError(raw,poly,tol) {
-    let max=0,sum=0;
-    for(const q of raw){const d=nearestPolyline(q,poly);max=Math.max(max,d);sum+=d*d;if(d>tol)return null;}
+    let sum=0;
+    for(const q of raw){const d=nearestPolyline(q,poly);if(d>tol)return null;sum+=d*d;}
     // Reverse test avoids shortcutting a notch or skipping part of a loop.
     for(let i=1;i<poly.length;i++){
       const a=poly[i-1],b=poly[i],n=Math.max(1,Math.ceil(dist(a,b)/Math.max(.5,tol)));
-      for(let k=0;k<=n;k++){const t=k/n,d=nearestPolyline({x:a.x+t*(b.x-a.x),y:a.y+t*(b.y-a.y)},raw);if(d>tol)return null;max=Math.max(max,d);}
+      for(let k=0;k<=n;k++){const t=k/n,d=nearestPolyline({x:a.x+t*(b.x-a.x),y:a.y+t*(b.y-a.y)},raw);if(d>tol)return null;}
     }
-    return {max,rms:Math.sqrt(sum/raw.length)};
+    return {rms:Math.sqrt(sum/raw.length)};
   }
   function fitPolygon(raw,tol,maxSides=64) {
     if(raw.length<5)return null;
@@ -1641,14 +1934,17 @@ function createTracer() {
     for(let i=2;i<r.length-1;i++)if(dist2(r[0],r[i])>dist2(r[0],r[b]))b=i;
     const seedTol=Math.max(2.2,tol*2.2);
     // Coarse proposals are refitted to all source samples, then tested at the actual tolerance.
-    let inds=rdpIndices(r.slice(0,b+1),seedTol).slice(0,-1).concat(rdpIndices(r.slice(b),seedTol).map(i=>i+b).slice(0,-1));
+    const inds=rdpIndices(r,seedTol,0,b),rest=rdpIndices(r,seedTol,b,r.length-1);
+    inds.pop();
+    for(let i=0;i<rest.length-1;i++)inds.push(rest[i]);
     // Eliminate arbitrary cycle start points and tiny raster stair steps.
     let changed=true;
     while(changed&&inds.length>3){changed=false;
       for(let j=0;j<inds.length;j++){
-        const i0=inds[(j+inds.length-1)%inds.length],i1=inds[(j+1)%inds.length];let pts=[];
-        for(let t=i0;;t=(t+1)%(r.length-1)){pts.push(r[t]);if(t===i1)break;}
-        if(pts.every(q=>segmentDistance(q,r[i0],r[i1])<=seedTol)){inds.splice(j,1);changed=true;break;}
+        const i0=inds[(j+inds.length-1)%inds.length],i1=inds[(j+1)%inds.length];
+        let t=i0;
+        while(t!==i1&&segmentDistance(r[t],r[i0],r[i1])<=seedTol)t=(t+1)%(r.length-1);
+        if(t===i1){inds.splice(j,1);changed=true;break;}
       }
     }
     if(inds.length<3||inds.length>maxSides)return null;
@@ -1697,49 +1993,79 @@ function createTracer() {
     let cx=mx+(xz*yy-yz*xy)/(2*den),cy=my+(yz*xx-xz*xy)/(2*den),r=p.reduce((s,q)=>s+Math.hypot(q.x-cx,q.y-cy),0)/p.length;
     // Geometric least squares refinement (rather than just algebraic error).
     for(let it=0;it<4;it++){
-      const rows=[],values=[];for(const q of p){const dx=cx-q.x,dy=cy-q.y,d=Math.hypot(dx,dy);if(d<1e-9)continue;rows.push([dx/d,dy/d,-1]);values.push(r-d);}
-      const delta=leastSquares(rows,values,3);if(!delta)break;cx+=delta[0];cy+=delta[1];r+=delta[2];
+      const equations=normalEquations(3);
+      for(const q of p) {
+        const dx=cx-q.x,dy=cy-q.y,d=Math.hypot(dx,dy);
+        if(d>=1e-9)equations.add([dx/d,dy/d,-1],r-d);
+      }
+      const delta=equations.solution();if(!delta)break;cx+=delta[0];cy+=delta[1];r+=delta[2];
     }
     if(!(r>1)||!Number.isFinite(r))return null;return {cx:snap(cx),cy:snap(cy),rx:snap(r),ry:snap(r),angle:0};
   }
-  function fitEllipse(p) {
-    if(p.length<12)return null;let mx=0,my=0;for(const q of p){mx+=q.x;my+=q.y;}mx/=p.length;my/=p.length;
-    const scale=Math.sqrt(p.reduce((v,q)=>v+sq(q.x-mx)+sq(q.y-my),0)/p.length);if(scale<2)return null;
-    const rows=p.map(q=>{const x=(q.x-mx)/scale,y=(q.y-my)/scale;return [x*x,x*y,y*y,x,y];});
-    const coef=leastSquares(rows,rows.map(()=>1),5);if(!coef)return null;const [A,B,C,D,E]=coef,det=A*C-B*B/4;
-    if(det<=1e-10||A+C<=0)return null;
+  function fitEllipseModels(p) {
+    if(p.length<12)return [];let mx=0,my=0;for(const q of p){mx+=q.x;my+=q.y;}mx/=p.length;my/=p.length;
+    const scale=Math.sqrt(p.reduce((v,q)=>v+sq(q.x-mx)+sq(q.y-my),0)/p.length);if(scale<2)return [];
+    const equations=normalEquations(5);
+    for(const q of p) {
+      const x=(q.x-mx)/scale,y=(q.y-my)/scale;
+      equations.add([x*x,x*y,y*y,x,y],1);
+    }
+    const coef=equations.solution();if(!coef)return [];const [A,B,C,D,E]=coef,det=A*C-B*B/4;
+    if(det<=1e-10||A+C<=0)return [];
     const xc=(-C*D+B*E/2)/(2*det),yc=(B*D/2-A*E)/(2*det),k=1+A*xc*xc+B*xc*yc+C*yc*yc;
-    const t=Math.sqrt(sq(A-C)+B*B),e1=(A+C-t)/2,e2=(A+C+t)/2;if(e1<=0||k<=0)return null;
-    let theta=.5*Math.atan2(B,A-C)+Math.PI/2;
-    let model={cx:mx+scale*xc,cy:my+scale*yc,rx:scale*Math.sqrt(k/e1),ry:scale*Math.sqrt(k/e2),angle:theta};
-    if(model.rx/model.ry>20)return null;
-    // Restrict near-axis ellipses to that simpler model when possible (validated later).
-    if(Math.abs(Math.sin(2*theta))<.015)model.angle=Math.round(theta/(Math.PI/2))*Math.PI/2;
-    if(Math.abs(Math.sin(model.angle))>.999999){[model.rx,model.ry]=[model.ry,model.rx];model.angle=0;}
-    else if(Math.abs(Math.sin(model.angle))<1e-8)model.angle=0;
-    for(const key of ['cx','cy','rx','ry'])model[key]=snap(model[key]);model.angle=snap(model.angle*180/Math.PI)*Math.PI/180;
-    return model;
+    const t=Math.sqrt(sq(A-C)+B*B),e1=(A+C-t)/2,e2=(A+C+t)/2;if(e1<=0||k<=0)return [];
+    const rx=scale*Math.sqrt(k/e1),ry=scale*Math.sqrt(k/e2);
+    if(rx/ry>20)return [];
+    const theta=.5*Math.atan2(B,A-C)+Math.PI/2,degrees=snap(theta*180/Math.PI);
+    const model={cx:snap(mx+scale*xc),cy:snap(my+scale*yc),rx:snap(rx),ry:snap(ry),angle:degrees*Math.PI/180};
+    if(Math.abs(Math.sin(2*theta))>=.015)return [model];
+    // Prefer the aligned model only when it passes the caller's geometry checks.
+    const quarter=Math.round(theta/(Math.PI/2)),aligned={...model,angle:0};
+    if(quarter%2)[aligned.rx,aligned.ry]=[aligned.ry,aligned.rx];
+    return degrees===quarter*90?[aligned]:[aligned,model];
   }
   function ellipsePoint(m,t) {const c=Math.cos(m.angle),s=Math.sin(m.angle);return {x:m.cx+m.rx*Math.cos(t)*c-m.ry*Math.sin(t)*s,y:m.cy+m.rx*Math.cos(t)*s+m.ry*Math.sin(t)*c};}
   function ellipseResidual(m,p) {
     const dx=p.x-m.cx,dy=p.y-m.cy,c=Math.cos(m.angle),s=Math.sin(m.angle),u=c*dx+s*dy,v=-s*dx+c*dy;
     const f=sq(u/m.rx)+sq(v/m.ry)-1,g=2*Math.hypot(u/sq(m.rx),v/sq(m.ry));return g>1e-12?Math.abs(f/g):Infinity;
   }
+  function ellipseFitsBounds(m,n,bounds,tol) {
+    if(!Number.isFinite(n))return false;
+    const co=Math.cos(m.angle),si=Math.sin(m.angle),sagitta=2*sq(Math.sin(Math.PI/(2*n)));
+    const fits=(center,extent,lo,hi)=>{
+      // The closest sampled parameter can be π/n from the continuous extremum.
+      const roundoff=16*Number.EPSILON*Math.max(1,Math.abs(center),extent,Math.abs(lo),Math.abs(hi));
+      const margin=tol+extent*sagitta+roundoff;
+      return Math.abs(center-extent-lo)<=margin&&Math.abs(center+extent-hi)<=margin;
+    };
+    return fits(m.cx,Math.hypot(m.rx*co,m.ry*si),bounds.minX,bounds.maxX)&&
+      fits(m.cy,Math.hypot(m.rx*si,m.ry*co),bounds.minY,bounds.maxY);
+  }
   function closedPrimitive(raw,tol) {
     const p=raw.slice(0,-1);if(p.length<10)return null;
-    for(const type of ['circle','ellipse']) {
-      const m=type==='circle'?fitCircle(p):fitEllipse(p);if(!m)continue;
-      if(p.some(q=>ellipseResidual(m,q)>tol))continue;
-      const poly=[],n=Math.max(40,Math.ceil(TAU*Math.max(m.rx,m.ry)/1.5));for(let i=0;i<n;i++)poly.push(ellipsePoint(m,TAU*i/n));poly.push(poly[0]);
-      const e=bidirectionalError(raw,poly,Math.min(m.rx,m.ry)<6?Math.min(tol,.22):tol);if(!e)continue;
-      if(Math.sign(area(poly))!==Math.sign(area(raw)))poly.reverse();
+    const bounds=pointBounds(p);
+    const validate=(m,type)=>{
+      const limit=Math.min(m.rx,m.ry)<6?Math.min(tol,.22):tol;
+      const n=Math.max(40,Math.ceil(TAU*Math.max(m.rx,m.ry)/1.5));
+      if(!ellipseFitsBounds(m,n,bounds,limit)||p.some(q=>ellipseResidual(m,q)>tol))return null;
+      const poly=[];
+      for(let i=0;i<n;i++)poly.push(ellipsePoint(m,TAU*i/n));
+      poly.push(poly[0]);
+      if(!bidirectionalError(raw,poly,limit))return null;
       const sweep=area(raw)>0?1:0,delta=sweep?Math.PI:-Math.PI;
       // Use endpoints derived from the rounded model for equivalent SVG shapes.
       const a=ellipsePoint(m,0),b=ellipsePoint(m,Math.PI);
       if(m.angle===0){a.x=m.cx+m.rx;a.y=m.cy;b.x=m.cx-m.rx;b.y=m.cy;}
       const arcs=[{type:'A',a,b,...m,sweep,large:0,start:0,delta},
         {type:'A',a:b,b:a,...m,sweep,large:0,start:delta,delta}];
-      return {type,model:m,segments:arcs,error:e};
+      return {type,model:m,segments:arcs};
+    };
+    const circle=fitCircle(p);
+    if(circle) {
+      const fit=validate(circle,'circle');if(fit)return fit;
+    }
+    for(const model of fitEllipseModels(p)) {
+      const fit=validate(model,'ellipse');if(fit)return fit;
     }
     return null;
   }
@@ -1756,42 +2082,59 @@ function createTracer() {
       if(den<1e-10)break;t-=num/den;
     }
     const cx=mid.x+t*nx,cy=mid.y+t*ny,r=Math.hypot(chord/2,t);if(r>1e7)return null;
-    let last=Math.atan2(a.y-cy,a.x-cx),start=last,total=0,backtrack=0,max=0;
+    let last=Math.atan2(a.y-cy,a.x-cx),total=0,forward=0,backward=0,max=0;
     for(let i=1;i<p.length;i++){
       const q=p[i],angle=Math.atan2(q.y-cy,q.x-cx);let d=angle-last;while(d>Math.PI)d-=TAU;while(d<-Math.PI)d+=TAU;
-      total+=d;last=angle;max=Math.max(max,Math.abs(Math.hypot(q.x-cx,q.y-cy)-r));
+      total+=d;if(d>0)forward+=d;else if(d<0)backward-=d;
+      last=angle;max=Math.max(max,Math.abs(Math.hypot(q.x-cx,q.y-cy)-r));
     }
     if(max>tol||Math.abs(total)<.20||Math.abs(total)>TAU-.05)return null;
-    last=start;for(let i=1;i<p.length;i++){const an=Math.atan2(p[i].y-cy,p[i].x-cx);let d=an-last;while(d>Math.PI)d-=TAU;while(d<-Math.PI)d+=TAU;if(d*Math.sign(total)<0)backtrack+=Math.abs(d);last=an;}
+    const backtrack=total>0?backward:forward;
     if(backtrack*r>Math.max(2,tol*4))return null;
-    // Radius serialization changes the SVG-computed center very slightly: rebuild it.
-    const radius=snap(r),height=Math.sqrt(Math.max(0,radius*radius-chord*chord/4)),sign=Math.sign(t)||1;
+    // Near a diameter, radius rounding can move the reconstructed center much
+    // farther than the radius increment. SVG numbers retain full precision.
+    const radius=r,height=Math.sqrt(Math.max(0,radius*radius-chord*chord/4)),sign=Math.sign(t)||1;
     const rcx=mid.x+sign*height*nx,rcy=mid.y+sign*height*ny;
     const st=Math.atan2(a.y-rcy,a.x-rcx),en=Math.atan2(b.y-rcy,b.x-rcx);let delta=en-st;
     if(total>0){while(delta<=0)delta+=TAU;}else{while(delta>=0)delta-=TAU;}
     const seg={type:'A',a,b,cx:rcx,cy:rcy,rx:radius,ry:radius,angle:0,sweep:delta>0?1:0,large:Math.abs(delta)>Math.PI?1:0,start:st,delta};
-    const flat=flatten([seg],.06);if(!bidirectionalError(p,flat,tol))return null;
+    const flat=flatten([seg],.0125);if(!bidirectionalError(p,flat,tol))return null;
     return seg;
   }
-  function ellipseArcFit(p,tol) {
+  function ellipseArcFit(p,tol,ta=null,tb=null) {
     if(p.length<18||dist(p[0],p[p.length-1])<5)return null;
-    const model=fitEllipse(p);if(!model||model.rx/model.ry>12)return null;
+    for(const model of fitEllipseModels(p)) {
+      if(Math.max(model.rx,model.ry)/Math.min(model.rx,model.ry)>12)return null;
+      const segment=ellipseArcFromModel(p,tol,model,ta,tb);
+      if(segment)return segment;
+    }
+    return null;
+  }
+  function ellipseArcFromModel(p,tol,model,ta,tb) {
     const a=p[0],b=p[p.length-1],co=Math.cos(model.angle),si=Math.sin(model.angle);
     const dx=(b.x-a.x)/2,dy=(b.y-a.y)/2,u=(co*dx+si*dy)/model.rx,v=(-si*dx+co*dy)/model.ry,l=u*u+v*v;
-    if(l<.001||l>=1)return null;
-    const height=Math.sqrt((1-l)/l),mx=(a.x+b.x)/2,my=(a.y+b.y)/2;
+    if(l<.001||!Number.isFinite(l))return null;
+    // A rounded fitted ellipse can place its endpoints just beyond a diameter.
+    // The smallest uniform radius expansion makes their midpoint a valid center,
+    // preserving the axis ratio; the ordinary geometry gates still decide acceptance.
+    if(l>1){const scale=Math.sqrt(l);model={...model,rx:model.rx*scale,ry:model.ry*scale};}
+    const height=l>=1?0:Math.sqrt((1-l)/l),mx=(a.x+b.x)/2,my=(a.y+b.y)/2;
     let best=null;
-    for(const sign of [-1,1]) {
+    // Antipodal endpoints leave one possible center, exactly at the midpoint.
+    for(const sign of height===0?[1]:[-1,1]) {
       const ox=-v*height*sign*model.rx,oy=u*height*sign*model.ry;
       const m={...model,cx:mx+co*ox-si*oy,cy:my+si*ox+co*oy};
       const param=q=>Math.atan2((-si*(q.x-m.cx)+co*(q.y-m.cy))/m.ry,(co*(q.x-m.cx)+si*(q.y-m.cy))/m.rx);
-      let last=param(a),start=last,total=0,back=0;
-      for(let i=1;i<p.length;i++){const t=param(p[i]);let d=t-last;while(d>Math.PI)d-=TAU;while(d<-Math.PI)d+=TAU;total+=d;last=t;}
+      let last=param(a),start=last,total=0,forward=0,backward=0;
+      for(let i=1;i<p.length;i++) {
+        const t=param(p[i]);let d=t-last;while(d>Math.PI)d-=TAU;while(d<-Math.PI)d+=TAU;
+        total+=d;if(d>0)forward+=d;else if(d<0)backward-=d;last=t;
+      }
       if(Math.abs(total)<.55||Math.abs(total)>TAU-.1)continue;
-      last=start;
-      for(let i=1;i<p.length;i++){const t=param(p[i]);let d=t-last;while(d>Math.PI)d-=TAU;while(d<-Math.PI)d+=TAU;if(d*Math.sign(total)<0)back+=Math.abs(d);last=t;}
+      const back=total>0?backward:forward;
       if(back*Math.min(m.rx,m.ry)>Math.max(2,tol*3))continue;
       const s={type:'A',a,b,...m,start,delta:total,sweep:total>0?1:0,large:Math.abs(total)>Math.PI?1:0};
+      if(!tangentsAgree(s,ta,tb))continue;
       const error=bidirectionalError(p,flatten([s],.025),tol);
       if(error&&(!best||error.rms<best.error.rms))best={segment:s,error};
     }
@@ -1837,7 +2180,7 @@ function createTracer() {
       maxV=Math.max(maxV,v);
     }
     let radius=(maxV-minV)/2,halfLength=(maxU-minU)/2-radius;
-    if(radius<2.5||halfLength<radius*.5)return null;
+    if(!(radius>0&&halfLength>0)||!Number.isFinite(radius)||!Number.isFinite(halfLength))return null;
     cx+=axis.dx*(minU+maxU)/2-axis.dy*(minV+maxV)/2;
     cy+=axis.dy*(minU+maxU)/2+axis.dx*(minV+maxV)/2;
 
@@ -1860,10 +2203,13 @@ function createTracer() {
       angle+=step[2];
       halfLength+=step[3];
       radius+=step[4];
-      if(radius<2.5||halfLength<radius*.5)return null;
+      if(!(radius>0&&halfLength>0)||!Number.isFinite(radius)||!Number.isFinite(halfLength))return null;
       if(Math.max(...step.map(Math.abs))<1e-6)break;
     }
 
+    // The initializer and intermediate iterates need not meet the final aspect
+    // threshold. Apply the original physical limits to the converged model.
+    if(radius<2.5||halfLength<radius*.5)return null;
     const co=Math.cos(angle),si=Math.sin(angle);
     radius=snap(radius);
     const a={x:cx-halfLength*co,y:cy-halfLength*si},b={x:cx+halfLength*co,y:cy+halfLength*si};
@@ -1892,6 +2238,14 @@ function createTracer() {
   function tangentAt(p,i,radius=8,closed=false) {
     // Quadratic regression over several pixels, not the next raster stair step.
     // Positive parameter always follows the contour, even at the right endpoint.
+    // A closed regression must not wrap beyond its opposite point. Long loops
+    // stop this length scan as soon as the requested window is known to fit.
+    if(closed) {
+      let length=0;
+      for(let j=1;j<p.length&&length<2*radius;j++)length+=dist(p[j-1],p[j]);
+      if(length<2*radius)radius=length/2;
+      if(radius<=1e-12)return {x:1,y:0};
+    }
     const rows=[],xs=[],ys=[];
     for(let k=-4;k<=4;k++) {
       const s=radius*k/4;
@@ -1928,28 +2282,87 @@ function createTracer() {
       // accumulates angle with scale; it should not become a spurious cusp.
       if(b>.80&&a>b*.65)candidates.push({i,score:a+.25*b,s:positions[i]});
     }
-    candidates.sort((a,b)=>b.score-a.score);const accepted=[];
-    for(const a of candidates)if(accepted.every(b=>{
-      let d=Math.abs(a.s-b.s);if(closed)d=Math.min(d,length-d);return d>large;
-    }))accepted.push(a);
-    return accepted.map(v=>v.i).sort((a,b)=>a-b);
+    // Keep contour order for local suppression; score order only chooses the
+    // winner. Each candidate belongs to at most two accepted neighborhoods.
+    const ranked=candidates.map((_,i)=>i).sort((a,b)=>candidates[b].score-candidates[a].score);
+    const blocked=new Uint8Array(candidates.length),accepted=[];
+    for(const index of ranked)if(!blocked[index]) {
+      const a=candidates[index];accepted.push(a.i);blocked[index]=1;
+      for(const direction of [-1,1])for(let step=1;step<candidates.length;step++) {
+        let j=index+direction*step;
+        if(closed)j=(j+candidates.length)%candidates.length;
+        else if(j<0||j>=candidates.length)break;
+        let distance=direction*(candidates[j].s-a.s);
+        if(closed&&distance<0)distance+=length;
+        if(distance>large)break;
+        blocked[j]=1;
+      }
+    }
+    return accepted.sort((a,b)=>a-b);
+  }
+  const coordinateBits=new DataView(new ArrayBuffer(8));
+  /** @param {number[]} values @returns {bigint[]} */
+  function scaledIntegers(values) {
+    // Every finite binary64 coordinate is a signed integer times a power of
+    // two. One common exponent also preserves unsnapped projected endpoints.
+    const parts=values.map(value=>{
+      coordinateBits.setFloat64(0,value);
+      const bits=coordinateBits.getBigUint64(0),exponent=Number((bits>>52n)&2047n);
+      const significand=(bits&0xfffffffffffffn)|(exponent?1n<<52n:0n);
+      return {mantissa:value<0?-significand:significand,exponent:significand===0n?2048:Math.max(1,exponent)};
+    });
+    const common=Math.min(...parts.map(p=>p.exponent));
+    return parts.map(p=>p.mantissa<<BigInt(p.exponent-common));
+  }
+  function exactCubicSelfIntersects(s) {
+    const [x,y,hx,hy,kx,ky,zx,zy]=scaledIntegers([s.a.x,s.a.y,s.c1.x,s.c1.y,s.c2.x,s.c2.y,s.b.x,s.b.y]);
+    const x0=hx-x,x1=kx-hx,x2=zx-kx,y0=hy-y,y1=ky-hy,y2=zy-ky;
+    const ax=x0-2n*x1+x2,ay=y0-2n*y1+y2,bx=3n*(x1-x0),by=3n*(y1-y0);
+    const cx=3n*x0,cy=3n*y0,d=ax*by-ay*bx,sum=ay*cx-ax*cy,k=bx*cy-by*cx;
+    if(d===0n) {
+      if(sum!==0n||k!==0n)return false;
+      // On a line, a change of sign of the quadratic derivative retraces the
+      // curve. Opposing middle and endpoint controls meet at a stationary
+      // point when their squared/product terms are equal.
+      const [first,middle,last]=(x0||x1||x2)?[x0,x1,x2]:[y0,y1,y2];
+      return first*last<0n||(middle*(first||last)<0n&&middle*middle>first*last);
+    }
+    if(x===zx&&y===zy)return false; // The ordinary closure is the unique pair.
+    // Divide B(u)-B(v) by u-v. For the two parameters, sum=d(u+v)
+    // and product=d²uv. Check the discriminant and both ends of [0,1].
+    if(sum*d<=0n||(2n*d-sum)*d<=0n)return false;
+    const product=sum*sum-k*d;
+    return sum*sum>4n*product&&product>=0n&&d*d-sum*d+product>=0n;
   }
   function cubicSelfIntersects(s) {
-    // A small cubic loop can lie entirely inside its distance tolerance. It
-    // must be rejected here so subdivision repairs only that fitting span,
-    // rather than making topology validation discard the complete chain.
-    // For distinct parameters u,v, divide B(u)-B(v) by u-v and solve for
-    // their sum and product. Keep the global checks for degenerate cases.
-    const ax=-s.a.x+3*s.c1.x-3*s.c2.x+s.b.x,ay=-s.a.y+3*s.c1.y-3*s.c2.y+s.b.y;
-    const bx=3*s.a.x-6*s.c1.x+3*s.c2.x,by=3*s.a.y-6*s.c1.y+3*s.c2.y;
-    const cx=3*(s.c1.x-s.a.x),cy=3*(s.c1.y-s.a.y);
-    const den=ax*by-ay*bx;
-    if(Math.abs(den)<1e-12)return false;
-    const sum=-(ax*cy-ay*cx)/den,product=sum*sum-(bx*cy-by*cx)/den;
-    const discriminant=sum*sum-4*product;
-    if(discriminant<=1e-12)return false;
-    const root=Math.sqrt(discriminant),u=(sum-root)/2,v=(sum+root)/2;
-    return u>=0&&v<=1&&!(same(s.a,s.b)&&u<1e-8&&v>1-1e-8);
+    const x0=s.c1.x-s.a.x,y0=s.c1.y-s.a.y,x1=s.c2.x-s.c1.x,y1=s.c2.y-s.c1.y;
+    const x2=s.b.x-s.c2.x,y2=s.b.y-s.c2.y;
+    // A strictly progressing coordinate distinguishes every pair of parameters.
+    if((s.a.x<s.b.x&&Math.min(x0,x1,x2)>=0)||(s.a.x>s.b.x&&Math.max(x0,x1,x2)<=0)||
+       (s.a.y<s.b.y&&Math.min(y0,y1,y2)>=0)||(s.a.y>s.b.y&&Math.max(y0,y1,y2)<=0))return false;
+    const x=s.b.x-s.a.x,y=s.b.y-s.a.y;
+    const m=Math.max(Math.abs(x0),Math.abs(y0),Math.abs(x1),Math.abs(y1),Math.abs(x2),Math.abs(y2),Math.abs(x),Math.abs(y));
+    if(m>=2**-200&&m<=2**200) {
+      const left=x0*y1-y0*x1,outer=x0*y2-y0*x2,right=x1*y2-y1*x2;
+      // Each cross has absolute error below 16εm², including edge subtraction.
+      // A sum of three crosses stays below areaError. Squares and products of
+      // crosses in the discriminant and endpoint tests stay below productError.
+      const m2=m*m,areaError=64*Number.EPSILON*m2,productError=512*Number.EPSILON*m2*m2;
+      const disc=4*left*right-outer*outer,d=outer-(left+right);
+      if(disc < -productError)return false;
+      if(Math.abs(d)>areaError) {
+        if(s.a.x===s.b.x&&s.a.y===s.b.y)return false;
+        // The two sums are proportional to u+v and 2-u-v. The endpoint
+        // products are proportional to uv and (1-u)(1-v), respectively.
+        const direction=Math.sign(d),sum=Math.min(direction*(outer-2*left),direction*(outer-2*right));
+        if(sum < -areaError)return false;
+        const first=x0*y-y0*x,last=x*y2-y*x2;
+        const product=Math.min(first*first-3*left*last,last*last-3*right*first);
+        if(product < -productError)return false;
+        if(disc>productError&&sum>areaError&&product>productError)return true;
+      }
+    }
+    return exactCubicSelfIntersects(s);
   }
   function constrainedCubic(p,ta,tb,tol) {
     const a=p[0],b=p[p.length-1],ts=[0];let length=0;
@@ -1981,7 +2394,11 @@ function createTracer() {
           const ddy=6*z*(s.c2.y-2*s.c1.y+a.y)+6*t*(b.y-2*s.c2.y+s.c1.y);
           const den=dx*dx+dy*dy+(q.x-p[i].x)*ddx+(q.y-p[i].y)*ddy;
           if(Math.abs(den)<1e-10)break;
-          const next=clamp(t-((q.x-p[i].x)*dx+(q.y-p[i].y)*dy)/den,ts[i-1]+1e-9,ts[i+1]-1e-9);
+          // Repeated source points can exhaust the strict padding interval.
+          // Inclusive neighbor bounds still keep every parameter in order.
+          const paddedLow=ts[i-1]+1e-9,paddedHigh=ts[i+1]-1e-9;
+          const next=clamp(t-((q.x-p[i].x)*dx+(q.y-p[i].y)*dy)/den,
+            paddedLow<=paddedHigh?paddedLow:ts[i-1],paddedLow<=paddedHigh?paddedHigh:ts[i+1]);
           if(Math.abs(next-t)<1e-7){t=next;break;}t=next;
         }
         ts[i]=t;
@@ -1991,13 +2408,22 @@ function createTracer() {
       if(!best||(simple&&!best.simple)||(simple===best.simple&&error<best.error))best={segment:s,error,split,simple};
       // Match the assembled chain's precision. A coarser chord can miss a
       // small reverse-distance excursion, which would discard the whole fit.
-      if(simple&&error<=tol*tol&&bidirectionalError(p,flatten([s],.0125),tol))return {...best,segment:s,ok:true};
+      if(simple&&error<=tol*tol&&bidirectionalError(p,flatten([s],.0125),tol))return {segment:s,ok:true};
     }
-    if(best?.simple&&bidirectionalError(p,flatten([best.segment],.0125),tol))best.ok=true;
-    return best;
+    if(best?.simple&&bidirectionalError(p,flatten([best.segment],.0125),tol))return {segment:best.segment,ok:true};
+    return best?{split:best.split,ok:false}:null;
   }
   function fitSmoothSpan(p,tol,ta,tb) {
-    const records=[];
+    const records=[],rejected=new Map();
+    // Subdivision fixes each range's endpoint tangents. Coalescing can revisit
+    // the same rejected range without repeating its deterministic fit.
+    const fitRange=(lo,hi,left,right)=>{
+      let ends=rejected.get(lo);
+      if(ends?.has(hi))return ends.get(hi);
+      const fit=constrainedCubic(p.slice(lo,hi+1),left,right,tol);
+      if(!fit?.ok){if(!ends)rejected.set(lo,ends=new Map());ends.set(hi,fit);}
+      return fit;
+    };
     function recurse(lo,hi,left,right,depth) {
       // Two samples support a line, not a tangent-constrained curve. On short
       // junction spurs, forcing estimated tangents can create a crossing loop.
@@ -2005,7 +2431,7 @@ function createTracer() {
         records.push({segment:line(p[lo],p[hi]),lo,hi,left,right});
         return;
       }
-      const pts=p.slice(lo,hi+1),fit=constrainedCubic(pts,left,right,tol);
+      const fit=fitRange(lo,hi,left,right);
       if(!fit?.ok&&depth>=22) {
         // Never accept an unchecked cubic merely because subdivision hit a
         // depth/size limit. Sample segments are a bounded-error local fallback.
@@ -2013,9 +2439,7 @@ function createTracer() {
         return;
       }
       if(fit?.ok) {
-        const d=dist(p[lo],p[hi])/3;
-        const segment=fit?.segment||{type:'C',a:p[lo],b:p[hi],c1:point(p[lo].x+d*left.x,p[lo].y+d*left.y),c2:point(p[hi].x-d*right.x,p[hi].y-d*right.y)};
-        records.push({segment,lo,hi,left,right});return;
+        records.push({segment:fit.segment,lo,hi,left,right});return;
       }
       const margin=Math.max(1,Math.floor((hi-lo)*.1));
       const split=clamp(lo+(fit?.split||Math.floor((hi-lo)/2)),lo+margin,hi-margin);
@@ -2028,43 +2452,106 @@ function createTracer() {
     let changed=true;
     for(let pass=0;changed&&pass<8;pass++) {
       changed=false;
-      for(let i=0;i<records.length-1;i++) {
-        const a=records[i],b=records[i+1],fit=constrainedCubic(p.slice(a.lo,b.hi+1),a.left,b.right,tol);
-        if(fit?.ok){records.splice(i,2,{segment:fit.segment,lo:a.lo,hi:b.hi,left:a.left,right:b.right});changed=true;i--;}
+      let write=0,read=0;
+      while(read<records.length) {
+        let a=records[read++];
+        while(read<records.length) {
+          const b=records[read],fit=fitRange(a.lo,b.hi,a.left,b.right);
+          if(!fit?.ok)break;
+          a={segment:fit.segment,lo:a.lo,hi:b.hi,left:a.left,right:b.right};
+          read++;changed=true;
+        }
+        records[write++]=a;
       }
+      records.length=write;
     }
     return records.map((r,i)=>({...r.segment,smoothStart:i>0&&r.segment.type==='C'&&records[i-1].segment.type==='C'}));
   }
-  function flatten(segments,epsilon=.02) {
+  function flatten(segments,epsilon=.02,visitCurve=null) {
     if(!segments.length)return [];
     const out=[segments[0].a];
+    let error=epsilon;
     const bez=(a,c1,c2,b,depth)=>{
-      if(depth>=18||Math.max(segmentDistance(c1,a,b),segmentDistance(c2,a,b))<=epsilon){out.push(b);return;}
+      const deviation=Math.max(segmentDistance(c1,a,b),segmentDistance(c2,a,b));
+      if(depth>=18||deviation<=epsilon){
+        if(deviation>error)error=deviation;
+        out.push(b);return;
+      }
       const mid=(p,q)=>({x:(p.x+q.x)/2,y:(p.y+q.y)/2});
       const u=mid(a,c1),v=mid(c1,c2),w=mid(c2,b),s=mid(u,v),t=mid(v,w),m=mid(s,t);
       bez(a,u,s,m,depth+1);bez(m,t,w,b,depth+1);
     };
     for(const s of segments){
-      if(s.type==='L')out.push(s.b);
-      else if(s.type==='C')bez(s.a,s.c1,s.c2,s.b,0);
+      if(s.type==='L'){out.push(s.b);continue;}
+      const first=out.length-1;error=epsilon;
+      if(s.type==='C')bez(s.a,s.c1,s.c2,s.b,0);
       else {
         const radius=Math.max(s.rx,s.ry);
         const step=4*Math.asin(Math.sqrt(Math.min(1,epsilon/(2*Math.max(radius,epsilon)))));
         const n=Math.max(2,Math.ceil(Math.abs(s.delta)/step));
         for(let k=1;k<n;k++)out.push(ellipsePoint(s,s.start+s.delta*k/n));out.push(s.b);
       }
+      if(visitCurve) {
+        // Include any difference between the analytic endpoints and the points
+        // used to join commands. Each Bézier hull or ellipse sagitta then lies
+        // within this distance of its own chord, including a depth-limited leaf.
+        error+=s.type==='C'?dist(out[first],s.a):Math.max(dist(out[first],ellipsePoint(s,s.start)),dist(s.b,ellipsePoint(s,s.start+s.delta)));
+        visitCurve(out,first,error);
+      }
     }
     return out;
   }
   function segmentTangent(s,atStart=true) {
     if(s.type==='L')return unit(s.b.x-s.a.x,s.b.y-s.a.y);
-    if(s.type==='C')return atStart?unit(s.c1.x-s.a.x,s.c1.y-s.a.y):unit(s.b.x-s.c2.x,s.b.y-s.c2.y);
+    if(s.type==='C') {
+      const endpoint=atStart?s.a:s.b,controls=atStart?[s.c1,s.c2,s.b]:[s.c2,s.c1,s.a];
+      for(const control of controls) {
+        const x=(atStart?1:-1)*(control.x-endpoint.x),y=(atStart?1:-1)*(control.y-endpoint.y);
+        if(Math.hypot(x,y)>1e-12)return unit(x,y);
+      }
+      return {x:1,y:0};
+    }
     const t=s.start+(atStart?0:s.delta),co=Math.cos(s.angle),si=Math.sin(s.angle),sign=Math.sign(s.delta);
     return unit(sign*(-s.rx*Math.sin(t)*co-s.ry*Math.cos(t)*si),sign*(-s.rx*Math.sin(t)*si+s.ry*Math.cos(t)*co));
   }
   function tangentsAgree(s,a,b) {
     const dot=(u,v)=>u.x*v.x+u.y*v.y;
     return (!a||dot(segmentTangent(s,true),a)>.99999)&&(!b||dot(segmentTangent(s,false),b)>.99999);
+  }
+
+  function fitStraightCandidate(p,lo,hi,tol,ta,tb,rmsLimit,maxLimit,inset=null) {
+    const points=p.slice(lo,hi+1),support=fitLineTLS(points);
+    if(support.rms>rmsLimit||support.max>maxLimit)return null;
+
+    const pinStart=lo===0,pinEnd=hi===p.length-1;
+    // One fixed endpoint constrains the fit. Two fixed endpoints define the chord.
+    const anchor=pinStart===pinEnd?null:pinStart?p[lo]:p[hi];
+    const fit=anchor?fitLineTLS(points,anchor):support;
+    const onLine=q=>{
+      const t=(q.x-fit.x)*fit.dx+(q.y-fit.y)*fit.dy;
+      return point(fit.x+t*fit.dx,fit.y+t*fit.dy);
+    };
+    const segment=line(pinStart?p[lo]:onLine(p[lo]),pinEnd?p[hi]:onLine(p[hi]));
+    if(!tangentsAgree(segment,pinStart?ta:null,pinEnd?tb:null))return null;
+
+    // Anchoring, snapping, and clipping the line to its ends can all change
+    // the residuals. Measure every source sample against the proposed segment.
+    let squaredError=0,maximum=0;
+    for(const q of points) {
+      const d=segmentDistance(q,segment.a,segment.b);
+      if(d>tol)return null;
+      squaredError+=d*d;
+      maximum=Math.max(maximum,d);
+    }
+    // The tolerance neighborhood of a segment is convex, so it contains the
+    // source edges as well as their vertices. Projection along the segment
+    // covers every position between the source endpoint projections. If each
+    // source endpoint also covers its matching segment end, it covers the
+    // remaining interval there. Otherwise retain the ordinary reverse check.
+    if((dist(p[lo],segment.a)>tol||dist(p[hi],segment.b)>tol)&&
+      !bidirectionalError(points,[segment.a,segment.b],tol))return null;
+    if(maximum<=maxLimit&&Math.sqrt(squaredError/points.length)<=rmsLimit)return {lo,hi,segment};
+    return inset?fitStraightCandidate(p,inset.lo,inset.hi,tol,ta,tb,rmsLimit,maxLimit):null;
   }
 
   function straightSpans(p,tol,ta,tb) {
@@ -2084,28 +2571,20 @@ function createTracer() {
     const limit=Math.min(tol,.25);
     const indices=rdpIndices(p,limit);
     const spans=[];
+    const rmsLimit=Math.min(tol,.07),maxLimit=Math.min(tol,.2);
+    const propose=(lo,hi)=>{
+      if(dist(p[lo],p[hi])<12)return null;
+      return fitStraightCandidate(p,lo,hi,tol,ta,tb,rmsLimit,maxLimit);
+    };
     for(let i=1;i<indices.length;i++) {
       const consumed=spans[spans.length-1]?.hi;
       const first=consumed>indices[i-1]?consumed+1:indices[i-1],last=indices[i];
       if(first>=last||dist(p[first],p[last])<12)continue;
-      const propose=(lo,hi)=>{
-        if(dist(p[lo],p[hi])<12)return null;
-        const points=p.slice(lo,hi+1),support=fitLineTLS(points);
-        if(support.rms>Math.min(tol,.07)||support.max>Math.min(tol,.2))return null;
-        const anchor=lo===0?p[lo]:hi===p.length-1?p[hi]:null;
-        const fit=anchor?fitLineTLS(points,anchor):support;
-        const onLine=q=>{const t=(q.x-fit.x)*fit.dx+(q.y-fit.y)*fit.dy;return point(fit.x+t*fit.dx,fit.y+t*fit.dy);};
-        const segment=line(lo===0?p[lo]:onLine(p[lo]),hi===p.length-1?p[hi]:onLine(p[hi]));
-        if(!tangentsAgree(segment,lo===0?ta:null,hi===p.length-1?tb:null))return null;
-        if(!bidirectionalError(points,[segment.a,segment.b],tol))return null;
-        return {lo,hi,segment};
-      };
       let candidate=propose(first,last);
-      // RDP places its split at the extreme sample of a bend or raster fringe,
-      // not necessarily at the end of the straight support. Search only a
-      // three-pixel neighborhood of those splits for the longest independently
-      // supported interior. Its omitted endpoints keep their ordinary curves,
-      // and every candidate uses the original support and fitting thresholds.
+      // An RDP split can fall on a bend or raster fringe. Within three pixels
+      // of the splits, omit the fewest samples that yield a supported fit.
+      // Among equal trim counts prefer the longest chord. Omitted samples
+      // keep their ordinary curves.
       if(!candidate) {
         let left=first,right=last;
         while(left+1<right&&dist(p[first],p[left+1])<=3)left++;
@@ -2164,28 +2643,18 @@ function createTracer() {
         continue;
       }
 
-      const pts=p.slice(lo,hi+1),support=fitLineTLS(pts);
-      if(support.rms>.45||support.max>.85) {
-        continue;
+      // A fixed corner can tilt an otherwise supported lattice interval.
+      // If only the emitted line's straightness fails, leave that one sample
+      // to the adjoining fit and test the complete remaining support once.
+      let inset=null;
+      // A one-sample gap can only emit a chord; it cannot promise a supplied
+      // endpoint tangent after removing that constrained endpoint from the fit.
+      if((lo===0)!==(hi===p.length-1)&&!(lo===0?ta:tb)) {
+        const first=lo===0?lo+1:lo,last=hi===p.length-1?hi-1:hi;
+        if(dist(p[first],p[last])>=32)inset={lo:first,hi:last};
       }
-
-      const anchor=lo===0?p[lo]:hi===p.length-1?p[hi]:null;
-      const fit=anchor?fitLineTLS(pts,anchor):support;
-      const onLine=q=>{
-        const t=(q.x-fit.x)*fit.dx+(q.y-fit.y)*fit.dy;
-        return point(fit.x+t*fit.dx,fit.y+t*fit.dy);
-      };
-      const a=lo===0?p[lo]:onLine(p[lo]);
-      const b=hi===p.length-1?p[hi]:onLine(p[hi]);
-      const segment=line(a,b);
-      if(!bidirectionalError(pts,[a,b],tol)) {
-        continue;
-      }
-      if(!tangentsAgree(segment,lo===0?ta:null,hi===p.length-1?tb:null)) {
-        continue;
-      }
-
-      spans.push({lo,hi,segment});
+      const candidate=fitStraightCandidate(p,lo,hi,tol,ta,tb,.45,.85,inset);
+      if(candidate)spans.push(candidate);
     }
     return spans;
   }
@@ -2193,7 +2662,11 @@ function createTracer() {
   function fitRoundTerminal(p,left,right,tol) {
     const ta=segmentTangent(left),tb=segmentTangent(right);
     if(ta.x*tb.x+ta.y*tb.y>-.995)return null;
-    const sign=Math.sign(area(p));
+    // Close the open cap window with its chord. Relative coordinates keep
+    // the winding independent of where the same ribbon sits on the canvas.
+    let twiceArea=0;
+    for(let i=2;i<p.length;i++)twiceArea+=cross(p[0],p[i-1],p[i]);
+    const sign=Math.sign(twiceArea);
     if(!sign)return null;
     const na={x:-ta.y,y:ta.x},nb={x:-tb.y,y:tb.x};
     const distance=(q,line,t)=>Math.abs(-(q.x-line.a.x)*t.y+(q.y-line.a.y)*t.x);
@@ -2248,23 +2721,55 @@ function createTracer() {
     return segment;
   }
 
-  function fitSpan(p,tol,ta=null,tb=null,allowSimple=true,preserveStraight=false) {
+  const sameVector=(u,v)=>u===v||(u!=null&&v!=null&&Object.is(u.x,v.x)&&Object.is(u.y,v.y));
+  function canReuseSupportDistance(previous,current) {
+    return previous?.length===current.length&&current.every((segment,i)=>{
+      const old=previous[i];
+      return segment===old||(segment.type==='L'&&old.type==='L'&&sameVector(segment.a,old.a)&&sameVector(segment.b,old.b));
+    });
+  }
+  function fitSupportGap(p,lo,hi,tol,ta,tb,cache,offset) {
+    // Each gap has the original interior samples. Its neighbors supply only
+    // its two projected endpoints and its two optional tangent constraints.
+    const start=offset+lo;
+    const key=cache ? `${start},${offset+hi}` : null;
+    const previous=cache?.entries.get(key);
+    const a=p[lo],b=p[hi];
+    if(previous&&sameVector(a,previous.a)&&sameVector(b,previous.b)&&sameVector(ta,previous.ta)&&sameVector(tb,previous.tb)) {
+      return previous.segments;
+    }
+    const segments=fitSpan(p.slice(lo,hi+1),tol,ta,tb,true,true,cache,start);
+    if(cache) {
+      // Charge the entry and its output references. When the cache is full,
+      // return the computed fit and leave the existing entries in place.
+      const previousWeight=previous ? 1+previous.segments.length : 0;
+      const used=cache.used-previousWeight+1+segments.length;
+      if(used<=cache.limit) {
+        cache.entries.set(key,{a,b,ta,tb,segments});
+        cache.used=used;
+      }
+    }
+    return segments;
+  }
+  function fitSpan(p,tol,ta=null,tb=null,allowSimple=true,preserveStraight=false,cache=null,offset=0) {
     if(p.length<2)return [];
     if(allowSimple) {
       const straight=line(p[0],p[p.length-1]);
       if(p.every(q=>segmentDistance(q,p[0],p[p.length-1])<=tol)&&tangentsAgree(straight,ta,tb))return [straight];
       const arc=arcFit(p,tol);if(arc&&tangentsAgree(arc,ta,tb))return [arc];
-      const ellipse=ellipseArcFit(p,tol);if(ellipse&&tangentsAgree(ellipse,ta,tb))return [ellipse];
+      const ellipse=ellipseArcFit(p,tol,ta,tb);if(ellipse)return [ellipse];
     }
     const straight=preserveStraight?straightSpans(p,tol,ta,tb):[];
-    while(straight.length) {
-      const terminals=new Map();
-      const binary=p.slice(1,-1).every(q=>Number.isInteger(q.x)&&Number.isInteger(q.y));
+    const last=p.length-1;
+    const binary=straight.length>0&&p.every((q,i)=>i===0||i===last||(Number.isInteger(q.x)&&Number.isInteger(q.y)));
+    // Only competing antialiased supports can trigger recursive gap retries.
+    if(!cache&&!binary&&straight.length>1)cache={entries:new Map(),used:0,limit:16*p.length};
+    const terminals=binary?new Map():null;
+    if(binary) {
       const supports=straight.slice();
       if(ta&&straight[0].lo>0)supports.unshift({lo:0,hi:0,virtual:true,segment:line({x:p[0].x-ta.x,y:p[0].y-ta.y},p[0])});
-      const last=p.length-1;
       if(tb&&straight[straight.length-1].hi<last)supports.push({lo:last,hi:last,virtual:true,segment:line(p[last],{x:p[last].x+tb.x,y:p[last].y+tb.y})});
-      if(binary)for(let i=1;i<supports.length;i++) {
+      for(let i=1;i<supports.length;i++) {
         const left=supports[i-1],right=supports[i];
         const samples=p.slice(Math.max(left.lo,left.hi-12),Math.min(right.hi,right.lo+12)+1);
         const terminal=fitRoundTerminal(samples,left.segment,right.segment,tol);
@@ -2276,55 +2781,61 @@ function createTracer() {
         else right.segment.a=terminal.b;
         terminals.set(left.hi,{hi:right.lo,segments});
       }
-      const source=p;
-      p=p.slice();
+    }
+    // Retries keep the same source samples and tolerance. Recursive gaps fit
+    // slices and leave completed commands untouched. The pieces partition
+    // source edges, with at most three commands per terminal, so retaining one
+    // prior assembly adds O(p.length) command references in this frame.
+    let verified=null;
+    while(straight.length) {
+      const projected=p.slice();
       for(const {lo,hi,segment} of straight) {
-        p[lo]=segment.a;
-        p[hi]=segment.b;
+        projected[lo]=segment.a;
+        projected[hi]=segment.b;
       }
-      const out=[];
+      const out=[],positions=binary?null:[];
       let start=0;
       let tangent=ta;
       for(const {lo,hi,segment} of straight) {
         const direction=segmentTangent(segment);
         if(lo>start) {
-          const terminal=terminals.get(start);
+          const terminal=terminals?.get(start);
           if(terminal?.hi===lo)out.push(...terminal.segments);
-          else out.push(...fitSpan(p.slice(start,lo+1),tol,tangent,direction,true,preserveStraight));
+          else out.push(...fitSupportGap(projected,start,lo,tol,tangent,direction,cache,offset));
         }
+        positions?.push(out.length);
         out.push(segment);
         start=hi;
         tangent=direction;
       }
-      if(start<p.length-1) {
-        const terminal=terminals.get(start);
-        if(terminal?.hi===p.length-1)out.push(...terminal.segments);
-        else out.push(...fitSpan(p.slice(start),tol,tangent,tb,true,preserveStraight));
+      if(start<last) {
+        const terminal=terminals?.get(start);
+        if(terminal?.hi===last)out.push(...terminal.segments);
+        else out.push(...fitSupportGap(projected,start,last,tol,tangent,tb,cache,offset));
       }
       // Projected support endpoints also change their adjoining curves. Check
       // the combined result against the untouched source span before accepting;
       // separate per-piece checks can otherwise cause a whole-chain fallback.
       // Flattening joins segment endpoints and cannot diagnose a disconnected
       // sequence by itself. Require continuity before comparing its distances.
-      if(out.every((segment,i)=>!i||same(out[i-1].b,segment.a))&&bidirectionalError(source,flatten(out,.0125),tol)) {
-        // The bridges between AA supports were fitted with both line tangents.
-        // A two-sample fallback can silently replace that bridge by a line and
-        // introduce a corner into a smooth curve. Drop the shorter conflicting
-        // support and refit the enlarged gap; retain the stronger straight run.
-        // Each retry removes one proposal and keeps the original evidence budget.
-        let rejected=-1;
-        if(!binary)for(let k=1;k<straight.length&&rejected<0;k++) {
-          const left=out.indexOf(straight[k-1].segment),right=out.indexOf(straight[k].segment);
-          for(let i=left+1;i<=right;i++)if(!tangentsAgree(out[i],segmentTangent(out[i-1],false),null)) {
-            const length=span=>dist2(span.segment.a,span.segment.b);
-            rejected=length(straight[k-1])<length(straight[k])?k-1:k;
-            break;
-          }
+      if(!out.every((segment,i)=>!i||same(out[i-1].b,segment.a)))break;
+      if(!canReuseSupportDistance(verified,out)&&!bidirectionalError(p,flatten(out,.0125),tol))break;
+      // The bridges between AA supports were fitted with both line tangents.
+      // A two-sample fallback can silently replace that bridge by a line and
+      // introduce a corner into a smooth curve. Drop the shorter conflicting
+      // support and refit the enlarged gap with the original evidence budget.
+      let rejected=-1;
+      if(positions)for(let k=1;k<straight.length&&rejected<0;k++) {
+        const left=positions[k-1],right=positions[k];
+        for(let i=left+1;i<=right;i++)if(!tangentsAgree(out[i],segmentTangent(out[i-1],false),null)) {
+          const length=span=>dist2(span.segment.a,span.segment.b);
+          rejected=length(straight[k-1])<length(straight[k])?k-1:k;
+          break;
         }
-        if(rejected<0)return out;
-        straight.splice(rejected,1);p=source;continue;
       }
-      p=source;break;
+      if(rejected<0)return out;
+      verified=out;
+      straight.splice(rejected,1);
     }
     // Thin protected coverage contours need accurate curved bridges as well as
     // straight supports. Spending the whole chain budget on each bridge can
@@ -2351,7 +2862,7 @@ function createTracer() {
     const original=p.slice();
     if(c.junctionOriginalA)original[0]=c.junctionOriginalA;
     if(c.junctionOriginalB)original[original.length-1]=c.junctionOriginalB;
-    const segments=fitOpen(original,tol,ta,tb,preserveStraight);
+    const segments=fitOpen(original,tol,ta,tb,preserveStraight),changedCubics=new Set();
     for(const [start,from,to] of [[true,original[0],p[0]],[false,original[original.length-1],p[p.length-1]]]) {
       if(same(from,to))continue;
       const s=segments[start?0:segments.length-1];
@@ -2360,18 +2871,21 @@ function createTracer() {
       if(s.type==='C') {
         const key=start?'c1':'c2',control=s[key];
         s[key]=point(control.x+to.x-from.x,control.y+to.y-from.y);
+        changedCubics.add(s);
       }
     }
+    // Both junctions can move the same cubic. Test its final controls together.
+    for(const s of changedCubics)if(cubicSelfIntersects(s))return null;
     if(!tangentsAgree(segments[0],ta,null)||!tangentsAgree(segments[segments.length-1],null,tb))return null;
     return bidirectionalError(p,flatten(segments,.0125),tol)?segments:null;
   }
   function fitClosed(p,tol,free=true,preserveStraight=false,ta=null,tb=null) {
-    let corners=findCorners(p,true,tol);
-    if(!free&&!corners.includes(0))corners.unshift(0);
+    const corners=findCorners(p,true,tol);
+    if(!free&&corners[0]!==0)corners.unshift(0);
     const n=p.length-1;
     if(corners.length) {
       const start=corners[0],q=p.slice(start,n).concat(p.slice(0,start));q.push(q[0]);
-      const indices=corners.map(i=>(i-start+n)%n).sort((a,b)=>a-b);indices.push(n);
+      const indices=corners.map(i=>i-start);indices.push(n);
       const out=[];
       for(let i=1;i<indices.length;i++) {
         const pts=q.slice(indices[i-1],indices[i]+1);
@@ -2391,9 +2905,18 @@ function createTracer() {
   }
   function rawSegments(p) {
     // Exactly lossless collinear compression is the final topology-safe fallback.
-    const out=[p[0]];for(let i=1;i<p.length-1;i++)if(Math.abs(cross(out[out.length-1],p[i],p[i+1]))>1e-10||
-      (p[i].x-out[out.length-1].x)*(p[i+1].x-p[i].x)+(p[i].y-out[out.length-1].y)*(p[i+1].y-p[i].y)<0)out.push(p[i]);out.push(p[p.length-1]);
-    return out.slice(1).map((q,i)=>line(out[i],q));
+    const out=[];
+    let start=p[0];
+    for(let i=1;i<p.length-1;i++) {
+      const q=p[i],next=p[i+1];
+      const backtrack=(q.x-start.x)*(next.x-q.x)+(q.y-start.y)*(next.y-q.y)<0;
+      if(Math.abs(cross(start,q,next))>1e-10||backtrack) {
+        out.push(line(start,q));
+        start=q;
+      }
+    }
+    out.push(line(start,p[p.length-1]));
+    return out;
   }
   function polygonParameter(p,poly) {
     let best={d:Infinity},len=0;
@@ -2414,9 +2937,10 @@ function createTracer() {
     out.push({x:B.q.x,y:B.q.y});return out;
   }
   function polygonGuideParts(g,proposal,tol,corners=new Map()) {
-    const todo=[],positions=new Map();let ok=true;
+    const todo=[],positions=new Map();
     for(const he of proposal.ring){
-      const c=g.chains[he>>1];if(c.guide){ok=false;break;}
+      const c=g.chains[he>>1];if(c.guide)return null;
+      const limit=Math.min(tol,c.detailTolerance||tol);
       const pts=c.freeLoop?((he&1)?proposal.fit.points.slice().reverse():proposal.fit.points.slice()):polygonPart(proposal.fit.points,corners.get(c.a.id)||c.a.evidence||c.raw[0],corners.get(c.b.id)||c.b.evidence||c.raw[c.raw.length-1],!(he&1));
 
       // An interior interface cannot occupy the frame, whose outside face
@@ -2425,27 +2949,35 @@ function createTracer() {
         const q=pts[i];
         return !same(p,q)&&((p.x===q.x&&(p.x===0||p.x===g.w))||(p.y===q.y&&(p.y===0||p.y===g.h)));
       });
-      if(overlapsFrame) {
-        ok=false;
-        break;
-      }
-      if(!bidirectionalError(c.samples,pts,Math.min(tol,c.detailTolerance||tol))){ok=false;break;}
+      if(overlapsFrame||!bidirectionalError(c.samples,pts,limit))return null;
       if(!c.freeLoop)for(const [node,p] of [[c.a,pts[0]],[c.b,pts[pts.length-1]]]){
-        if(dist(node.evidence||node.original,p)>Math.min(tol,c.detailTolerance||tol)){ok=false;break;}
-        if((node.x===0&&p.x!==0)||(node.x===g.w&&p.x!==g.w)||(node.y===0&&p.y!==0)||(node.y===g.h&&p.y!==g.h)){ok=false;break;}
-        if(node.locked&&dist(node.p,p)>1e-8){ok=false;break;}
+        if(dist(node.evidence||node.original,p)>limit)return null;
+        if((node.x===0&&p.x!==0)||(node.x===g.w&&p.x!==g.w)||(node.y===0&&p.y!==0)||(node.y===g.h&&p.y!==g.h))return null;
+        if(node.locked&&dist(node.p,p)>1e-8)return null;
         positions.set(node.id,p);
       }
       todo.push({c,pts});
     }
-    return ok?{todo,positions}:null;
+    return {todo,positions};
   }
-  function installPolygonGuides(g,faces,tol) {
+  function guideRingWithinLimit(ring,chains,maximum) {
+    // ringPoints omits each shared endpoint and closes the assembled ring once.
+    let count=1;
+    for(const he of ring) {
+      count+=chains[he>>1].samples.length-1;
+      if(count>maximum)return false;
+    }
+    return true;
+  }
+  function installPolygonGuides(g,faces,tol,primitiveFits) {
     const proposals=[];
     for(const face of faces) {
       const rings=g.loops[face.id];if(rings.length!==1||face.size<20)continue;
-      const raw=ringPoints(rings[0],g.chains,'samples');if(raw.length>12000)continue;
-      if(closedPrimitive(raw,tol))continue;
+      const ring=rings[0];
+      if(!guideRingWithinLimit(ring,g.chains,12000))continue;
+      const raw=ringPoints(ring,g.chains,'samples'),primitive=closedPrimitive(raw,tol);
+      if(primitiveFits&&ring.length>=2)primitiveFits.set(ring,primitive);
+      if(primitive)continue;
       const fit=fitPolygon(raw,tol);
       if(fit) {
         const capsule=rings[0].length===1&&g.chains[rings[0][0]>>1].freeLoop?fitCapsule(raw,tol):null;
@@ -2506,7 +3038,7 @@ function createTracer() {
       }
       const adjusted=corners.size?polygonGuideParts(g,proposal,tol,corners):null;
       const supported=adjusted&&adjusted.todo.every(({c,pts})=>{
-        if(c.freeLoop)return true;
+        if(c.freeLoop||pts.length<=2)return true;
         const limit=Math.min(tol,c.detailTolerance||tol);
         const detected=findCorners(c.samples,c.closed,limit).map(i=>c.samples[i]);
 
@@ -2521,34 +3053,71 @@ function createTracer() {
     }
     return accepted;
   }
-  function closestEllipsePoint(m,p) {
+  function closestEllipseAngle(m,p) {
     const co=Math.cos(m.angle),si=Math.sin(m.angle),x=co*(p.x-m.cx)+si*(p.y-m.cy),y=-si*(p.x-m.cx)+co*(p.y-m.cy);
-    let t=Math.atan2(y/m.ry,x/m.rx);
-    for(let i=0;i<10;i++) {
-      const c=Math.cos(t),s=Math.sin(t),px=m.rx*c,py=m.ry*s,dx=-m.rx*s,dy=m.ry*c,den=dx*dx+dy*dy+(px-x)*(-m.rx*c)+(py-y)*(-m.ry*s);
-      if(Math.abs(den)<1e-10)break;const step=clamp(((px-x)*dx+(py-y)*dy)/den,-.25,.25);t-=step;if(Math.abs(step)<1e-10)break;
+    if(m.rx===m.ry)return Math.atan2(y,x);
+    const X=Math.abs(x),Y=Math.abs(y),A=m.rx*X,B=m.ry*Y,D=(m.ry-m.rx)*(m.ry+m.rx);
+    let t;
+    // An interior point on the major axis can have two equally near points.
+    // Take the positive unobserved coordinate, including at the center.
+    if(Y===0)t=D<0?Math.acos(Math.min(1,A/-D)):0;
+    else if(X===0)t=D>0?Math.asin(Math.min(1,B/D)):Math.PI/2;
+    else {
+      // Reflect into the query's quadrant. The squared-distance derivative
+      // has the sign of H = D + A/cos(t) - B/sin(t), strictly increasing
+      // from -Infinity to +Infinity. Its unique zero is the global minimum.
+      const epsilon=1e-13;
+      let lo=0,hi=Math.PI/2;
+      t=Math.atan2(Y/m.ry,X/m.rx);
+      for(let i=0;i<55;i++) {
+        const s=Math.sin(t),c=Math.cos(t),g=s*(A+D*c)-B*c;
+        // H' >= min(A,B). This certifies the parameter error without trusting
+        // a Newton step that can stall near the end of a thin ellipse.
+        if(Math.abs(g)<=epsilon*s*c*Math.min(A,B))break;
+        if(g<0)lo=t;else hi=t;
+        if(hi-lo<=epsilon){t=(lo+hi)/2;break;}
+        if(i<8) {
+          const derivative=D*(c*c-s*s)+A*c+B*s;
+          if(derivative>0) {
+            const next=t-g/derivative;
+            if(next>lo&&next<hi){t=next;continue;}
+          }
+        }
+        t=(lo+hi)/2;
+      }
     }
-    return {p:ellipsePoint(m,t),t};
+    if(x<0)t=Math.PI-t;
+    return y<0?-t:t;
   }
-  function installPrimitiveGuides(g,faces,tol) {
+  function installPrimitiveGuides(g,faces,tol,primitiveFits) {
     let count=0;
     for(const face of faces)for(const ring of g.loops[face.id]) {
       if(ring.length<2||face.size<24)continue;
+      if(!guideRingWithinLimit(ring,g.chains,16000))continue;
       const chains=ring.map(he=>g.chains[he>>1]);if(chains.some(c=>c.guide||c.curveGuide))continue;
-      const raw=ringPoints(ring,g.chains,'samples');if(raw.length>16000)continue;
-      const limit=Math.min(tol,...chains.map(c=>c.detailTolerance||tol)),fit=closedPrimitive(raw,limit);if(!fit)continue;
+      const limit=Math.min(tol,...chains.map(c=>c.detailTolerance||tol));
+      // The polygon pass tests this ring at tol. Its result, including a miss,
+      // applies only to the same oriented samples and the same error budget.
+      const fit=limit===tol&&primitiveFits?.has(ring)?primitiveFits.get(ring):closedPrimitive(ringPoints(ring,g.chains,'samples'),limit);
+      if(!fit)continue;
       const positions=new Map(),todo=[];let ok=true;
       for(const c of chains) {
-        const a=closestEllipsePoint(fit.model,c.a.evidence||c.a.original),b=closestEllipsePoint(fit.model,c.b.evidence||c.b.original);
-        for(const [node,q] of [[c.a,a.p],[c.b,b.p]]) {
+        const start=closestEllipseAngle(fit.model,c.a.evidence||c.a.original),end=closestEllipseAngle(fit.model,c.b.evidence||c.b.original);
+        const a=ellipsePoint(fit.model,start),b=ellipsePoint(fit.model,end);
+        for(const [node,q] of [[c.a,a],[c.b,b]]) {
           if(dist(node.evidence||node.original,q)>limit||(node.locked&&!same(node.p,q))||node.x===0||node.y===0||node.x===g.w||node.y===g.h){ok=false;break;}
           positions.set(node.id,q);
         }
         if(!ok)break;
-        let last=a.t,total=0;
-        for(const q of c.samples.slice(1,-1)) {const t=closestEllipsePoint(fit.model,q).t;let d=t-last;while(d>Math.PI)d-=TAU;while(d<-Math.PI)d+=TAU;total+=d;last=t;}
-        let delta=b.t-a.t;if(total>=0){while(delta<=0)delta+=TAU;}else{while(delta>=0)delta-=TAU;}
-        const s={type:'A',a:a.p,b:b.p,...fit.model,start:a.t,delta,sweep:delta>0?1:0,large:Math.abs(delta)>Math.PI?1:0};
+        let last=start,total=0;
+        for(let i=1;i<c.samples.length;i++) {
+          const t=i===c.samples.length-1?end:closestEllipseAngle(fit.model,c.samples[i]);
+          let step=t-last;
+          if(step>Math.PI)step-=TAU;else if(step<-Math.PI)step+=TAU;
+          total+=step;last=t;
+        }
+        let delta=end-start;if(total>=0){while(delta<=0)delta+=TAU;}else{while(delta>=0)delta-=TAU;}
+        const s={type:'A',a,b,...fit.model,start,delta,sweep:delta>0?1:0,large:Math.abs(delta)>Math.PI?1:0};
         if(!bidirectionalError(c.samples,flatten([s],.025),limit)){ok=false;break;}
         todo.push({c,s});
       }
@@ -2587,9 +3156,9 @@ function createTracer() {
     } while(edge>=0&&edge!==first&&length<14);
     return points;
   }
-  function hasSupportedJunctionCorner(g,a,b,node) {
+  function hasSupportedJunctionCorner(g,a,b,node,shared) {
     const supports=[];
-    const shared=[a.c.left,a.c.right].find(face=>face>=0&&(face===b.c.left||face===b.c.right));
+    shared??=[a.c.left,a.c.right].find(face=>face>=0&&(face===b.c.left||face===b.c.right));
     if(shared===undefined)return false;
     for(const entry of [a,b]) {
       const observed=junctionContourSamples(g,entry,shared,node.original);
@@ -2621,12 +3190,21 @@ function createTracer() {
     const incident=new Map();let joined=0;
     for(const c of g.chains)if(!c.freeLoop&&!c.closed&&c.samples.length>=8)for(const [node,start] of [[c.a,true],[c.b,false]]) {
       if(node.out.length!==3)continue;
-      const p=(start?c.samples:c.samples.slice().reverse()).slice();p[0]=node.p;
       let t;
       if(c.curveGuide){t=segmentTangent(start?c.curveGuide[0]:c.curveGuide[c.curveGuide.length-1],start);if(!start)t={x:-t.x,y:-t.y};}
       else if(c.guide){const q=start?c.guide[1]:c.guide[c.guide.length-2];t=unit(q.x-node.p.x,q.y-node.p.y);}
       else if(c[start?'junctionTangentA':'junctionTangentB']) {t=c[start?'junctionTangentA':'junctionTangentB'];if(!start)t={x:-t.x,y:-t.y};}
-      else t=tangentAt(p,0,Math.min(9,Math.max(3,p.length/3)));
+      else {
+        const radius=Math.min(9,Math.max(3,c.samples.length/3)),points=[node.p];
+        let remaining=radius;
+        for(let i=1;i<c.samples.length;i++) {
+          const q=c.samples[start?i:c.samples.length-1-i],step=dist(points[points.length-1],q);
+          points.push(q);
+          if(step>=remaining&&step>0)break;
+          remaining-=step;
+        }
+        t=tangentAt(points,0,radius);
+      }
       if(!incident.has(node.id))incident.set(node.id,[]);incident.get(node.id).push({c,start,t,fixed:!!(c.guide||c.curveGuide)});
     }
     for(const entries of incident.values()) {
@@ -2636,8 +3214,8 @@ function createTracer() {
         if(dot<best){best=dot;pair=[a,b];}
       }
       if(!pair)continue;const [a,b]=pair;
-      if(hasSupportedJunctionCorner(g,a,b,a.start?a.c.a:a.c.b))continue;
       if(a.fixed&&b.fixed)continue;
+      if(hasSupportedJunctionCorner(g,a,b,a.start?a.c.a:a.c.b))continue;
       const t=a.fixed?a.t:b.fixed?{x:-b.t.x,y:-b.t.y}:unit(a.t.x-b.t.x,a.t.y-b.t.y);
       for(const [entry,sign] of [[a,1],[b,-1]])if(!entry.fixed) {
         const forward=entry.start?sign:-sign;entry.c[entry.start?'tangentA':'tangentB']={x:t.x*forward,y:t.y*forward};
@@ -2648,33 +3226,32 @@ function createTracer() {
   }
 
   function clearancePreserved(raw,flat,tol) {
-    // Keep narrow openings between non-neighboring arms. This checks raw
-    // vertices in a local grid, skips pairs under 12px of contour arclength,
-    // and detects fitted clearance loss only above 0.75px; sub-sample gaps can
-    // therefore escape this bounded check.
+    // Check every nearby pair at least 12px apart along the contour. A third
+    // arm can be closer to a source vertex than the opening the fit narrows.
     const closed=raw.length>2&&same(raw[0],raw[raw.length-1]),n=closed?raw.length-1:raw.length;
-    if(n<24)return true;
+    if(n<2)return true;
     const positions=new Float64Array(n);let total=0;
     for(let i=1;i<n;i++){total+=dist(raw[i-1],raw[i]);positions[i]=total;}
     if(closed)total+=dist(raw[n-1],raw[0]);
-    const maxGap=Math.min(6,2*tol+1),cellSize=maxGap,grid=new Map();
+    if(total<(closed?24:12))return true;
+    const maxGap=Math.min(6,2*tol+1),grid=new Map(),projections=new Array(n);
     const key=(x,y)=>x+':'+y;
-    const nearest=q=>{
-      const hit={x:0,y:0};
-      return Number.isFinite(nearestPolyline(q,flat,hit))?hit:null;
+    const projected=i=>{
+      if(projections[i]===undefined) {
+        const hit={x:0,y:0};
+        projections[i]=Number.isFinite(nearestPolyline(raw[i],flat,hit))?hit:null;
+      }
+      return projections[i];
     };
     for(let i=0;i<n;i++) {
-      const p=raw[i],cx=Math.floor(p.x/cellSize),cy=Math.floor(p.y/cellSize);
-      let nearestIndex=-1,nearestDistance=maxGap;
+      const p=raw[i],cx=Math.floor(p.x/maxGap),cy=Math.floor(p.y/maxGap);
       for(let y=cy-1;y<=cy+1;y++)for(let x=cx-1;x<=cx+1;x++)for(const j of grid.get(key(x,y))||[]) {
-        let along=Math.abs(positions[i]-positions[j]);if(closed)along=Math.min(along,total-along);
-        if(along<12)continue;
+        const along=positions[i]-positions[j];
+        if(along<12||(closed&&total-along<12))continue;
         const distance=dist(p,raw[j]);
-        if(distance<nearestDistance){nearestDistance=distance;nearestIndex=j;}
-      }
-      if(nearestIndex>=0) {
-        const a=nearest(p),b=nearest(raw[nearestIndex]);
-        if(a&&b&&dist(a,b)<nearestDistance-.75)return false;
+        if(distance<=.75||distance>=maxGap)continue;
+        const a=projected(i),b=projected(j);
+        if(a&&b&&dist(a,b)<distance-.75)return false;
       }
       const cell=key(cx,cy),entries=grid.get(cell)||[];entries.push(i);grid.set(cell,entries);
     }
@@ -2692,32 +3269,34 @@ function createTracer() {
       p=p.slice(start,-1).concat(p.slice(0,start+1));
     }
     const crossings=records=>{
-      const edges=[],hash=new Map(),bad=new Set(),cell=12;
-      for(let index=0;index<records.length;index++) {
-        const flat=flatten([records[index].segment],.001);
-        for(let k=1;k<flat.length;k++) {
-          const a=flat[k-1],b=flat[k];if(dist2(a,b)<1e-18)continue;
-          edges.push({a,b,index,curved:records[index].segment.type!=='L'});
-        }
+      const segments=records.map(r=>r.segment),flat=flatten(segments,.001);
+      const chain={id:0,flat,segments,flatTolerance:.001,closed},geometry=intersectionGeometry(chain);
+      const edges=[],hash=new Map(),bad=new Set(geometry.unsafe);
+      if(bad.size)return bad;
+      let index=0;
+      for(let i=1;i<flat.length;i++) {
+        const a=flat[i-1],b=flat[i],s=segments[index];
+        if(!equalCoordinates(a,b))edges.push({a,b,i,index,curved:s.type!=='L'});
+        if(b===s.b)index++;
       }
       for(let id=0;id<edges.length;id++) {
         const edge=edges[id],{a,b,index}=edge,margin=.0021;
-        const xmin=Math.floor((Math.min(a.x,b.x)-margin)/cell),xmax=Math.floor((Math.max(a.x,b.x)+margin)/cell);
-        const ymin=Math.floor((Math.min(a.y,b.y)-margin)/cell),ymax=Math.floor((Math.max(a.y,b.y)+margin)/cell),seen=new Set();
-        for(let y=ymin;y<=ymax;y++)for(let x=xmin;x<=xmax;x++) {
-          const key=x+','+y,bin=hash.get(key)||[];
-          for(const other of bin)if(!seen.has(other)) {
-            seen.add(other);const e=edges[other];
-            if(Math.max(a.x,b.x)+margin<Math.min(e.a.x,e.b.x)||Math.max(e.a.x,e.b.x)+margin<Math.min(a.x,b.x)||
-              Math.max(a.y,b.y)+margin<Math.min(e.a.y,e.b.y)||Math.max(e.a.y,e.b.y)+margin<Math.min(a.y,b.y))continue;
-            const adjacent=other===id-1||(closed&&id===edges.length-1&&other===0);
-            if(segmentConflict(a,b,e.a,e.b,adjacent)||(!adjacent&&(edge.curved||e.curved)&&
-              Math.min(segmentDistance(a,e.a,e.b),segmentDistance(b,e.a,e.b),segmentDistance(e.a,a,b),segmentDistance(e.b,a,b))<(edge.curved?.001:0)+(e.curved?.001:0)+.0001)) {
-              bad.add(index);bad.add(e.index);
+        const seen=new Set();
+        visitChordRows(a,b,margin,(y,first,last)=>{
+          for(let x=first;x<=last;x++) {
+            const key=x+','+y,bin=hash.get(key)||[];
+            for(const other of bin)if(!seen.has(other)) {
+              seen.add(other);const e=edges[other];
+              if(Math.max(a.x,b.x)+margin<Math.min(e.a.x,e.b.x)||Math.max(e.a.x,e.b.x)+margin<Math.min(a.x,b.x)||
+                Math.max(a.y,b.y)+margin<Math.min(e.a.y,e.b.y)||Math.max(e.a.y,e.b.y)+margin<Math.min(a.y,b.y))continue;
+              const incidences=(other===id-1?2:0)|(closed&&id===edges.length-1&&other===0?4:0);
+              if(intersectionPair(chain,edge.i,edge.curved,chain,e.i,e.curved,incidences)) {
+                bad.add(index);bad.add(e.index);
+              }
             }
+            if(!hash.has(key))hash.set(key,bin);bin.push(id);
           }
-          if(!hash.has(key))hash.set(key,bin);bin.push(id);
-        }
+        });
       }
       return bad;
     };
@@ -2758,9 +3337,10 @@ function createTracer() {
     return crossings(records).size?segments:records.map(r=>r.segment);
   }
 
-  function fitChain(c,tol,exact=false,clearanceTolerance=null) {
+  function fitChain(c,tol,exact=false) {
     tol=Math.min(tol,c.detailTolerance||tol);
-    clearanceTolerance??=tol;
+    // A tighter distance fit still protects openings in the initial neighborhood.
+    c.clearanceTolerance??=tol;
     c.primitive=null;c.fitTolerance=exact?0:tol;c.exact=exact;c.sampleFallback=false;
     let p=(exact?c.raw:c.samples||c.raw).slice();
     const preserveStraight=c.preserveStraight||c.samples===c.raw;
@@ -2793,16 +3373,12 @@ function createTracer() {
       if(primitive){c.primitive=primitive;c.segments=primitive.segments;}
       else {
         const poly=fitPolygon(p,tol),capsule=fitCapsule(p,tol);
-        if(capsule&&(!poly||capsule.error.rms<poly.error.rms*.95)) {
-          const rounded=roundedRectangle(p,tol);
-          c.primitive=rounded&&rounded.error.rms<=capsule.error.rms+.02?rounded:null;
-          c.segments=(c.primitive||capsule).segments;
-        }
-        else if(poly)c.segments=poly.points.slice(1).map((q,i)=>line(poly.points[i],q));
+        const capsuleWins=capsule&&(!poly||capsule.error.rms<poly.error.rms*.95);
+        if(poly&&!capsuleWins)c.segments=poly.points.slice(1).map((q,i)=>line(poly.points[i],q));
         else {
           const rounded=roundedRectangle(p,tol);
-          if(rounded){c.primitive=rounded;c.segments=rounded.segments;}
-          else c.segments=fitClosed(p,tol,true,preserveStraight);
+          if(rounded&&(!capsule||rounded.error.rms<=capsule.error.rms+.02))c.primitive=rounded;
+          c.segments=c.primitive?.segments||capsule?.segments||fitClosed(p,tol,true,preserveStraight);
         }
       }
     } else if(c.closed)c.segments=fitClosed(p,tol,false,preserveStraight,c.repairTangentA,c.repairTangentB);
@@ -2819,10 +3395,7 @@ function createTracer() {
     if(!exact&&!bidirectionalError(p,c.flat,tol+.02)) {
       c.primitive=null;c.sampleFallback=true;c.segments=rawSegments(p);c.flat=flatten(c.segments,.0125);
     }
-    // A tighter fit must still inspect the original neighborhood. Shrinking
-    // the search with each retry can hide the pair that rejected its guide.
-
-    if(!exact&&!clearancePreserved(p,c.flat,clearanceTolerance)) {
+    if(!exact&&!clearancePreserved(p,c.flat,c.clearanceTolerance)) {
       c.clearanceRetries=(c.clearanceRetries||0)+1;
       if(c.curveGuide||c.guide)c.clearanceGuideDrops=(c.clearanceGuideDrops||0)+1;
       const tighter=tol*.5;
@@ -2831,86 +3404,134 @@ function createTracer() {
         if(c.curveGuide)c.curveGuide=null;
         if(c.guide)c.guide=null;
         c.guideKind=null;
-        fitChain(c,tighter,false,clearanceTolerance);
+        fitChain(c,tighter);
       }
       else {
         c.primitive=null;c.sampleFallback=true;c.segments=rawSegments(p);c.flat=flatten(c.segments,.0125);
       }
     }
   }
-  const jointOwnershipIndexes=new WeakMap();
-  function createJointOwnershipValidator(g,faces) {
-    let index=jointOwnershipIndexes.get(faces);
-    if(!index) {
-      const points=[];
-      for(const face of faces)for(const p of [face.witness,...(face.probes||[])])points.push({id:points.length,p,face:face.id});
-      const build=items=>{
-        if(!items.length)return null;
-        let minX=Infinity,minY=Infinity,maxX=-Infinity,maxY=-Infinity;
-        for(const {p} of items){minX=Math.min(minX,p.x);minY=Math.min(minY,p.y);maxX=Math.max(maxX,p.x);maxY=Math.max(maxY,p.y);}
-        if(items.length<=16)return {minX,minY,maxX,maxY,items};
-        const axis=maxX-minX>=maxY-minY?'x':'y';items.sort((a,b)=>a.p[axis]-b.p[axis]);
-        const middle=items.length>>1;
-        return {minX,minY,maxX,maxY,left:build(items.slice(0,middle)),right:build(items.slice(middle))};
-      };
-      index=build(points);jointOwnershipIndexes.set(faces,index);
-    }
-    const collect=(node,box,points)=>{
-      if(!node||node.maxX<box.minX||node.minX>box.maxX||node.maxY<box.minY||node.minY>box.maxY)return;
-      if(node.items) {
-        for(const item of node.items){const p=item.p;if(p.x>=box.minX&&p.x<=box.maxX&&p.y>=box.minY&&p.y<=box.maxY)points.set(item.id,item);}
-      } else {collect(node.left,box,points);collect(node.right,box,points);}
+  const ownershipIndexes=new WeakMap();
+  function ownershipIndex(faces) {
+    let index=ownershipIndexes.get(faces);if(index)return index;
+    // Witnesses and probes are fixed before fitting. Build their spatial tree
+    // only when a curved chain or a joint proposal first needs a query.
+    let root;
+    const build=items=>{
+      if(!items.length)return null;
+      let minX=Infinity,minY=Infinity,maxX=-Infinity,maxY=-Infinity;
+      for(const {p} of items){minX=Math.min(minX,p.x);minY=Math.min(minY,p.y);maxX=Math.max(maxX,p.x);maxY=Math.max(maxY,p.y);}
+      if(items.length<=16)return {minX,minY,maxX,maxY,items};
+      const axis=maxX-minX>=maxY-minY?'x':'y';items.sort((a,b)=>a.p[axis]-b.p[axis]);
+      const middle=items.length>>1;
+      return {minX,minY,maxX,maxY,left:build(items.slice(0,middle)),right:build(items.slice(middle))};
     };
+    function query(minX,minY,maxX,maxY,match,overlaps=null) {
+      if(root===undefined) {
+        const points=[];
+        for(const face of faces)for(const p of [face.witness,...(face.probes||[])])points.push({id:points.length,p,face:face.id});
+        root=build(points);
+      }
+      function visit(node) {
+        if(!node||node.maxX<minX||node.minX>maxX||node.maxY<minY||node.minY>maxY)return false;
+        if(overlaps&&!overlaps(node))return false;
+        if(!node.items)return visit(node.left)||visit(node.right);
+        for(const item of node.items){const p=item.p;if(p.x>=minX&&p.x<=maxX&&p.y>=minY&&p.y<=maxY&&match(item))return true;}
+        return false;
+      }
+      return visit(root);
+    }
+    const paths=new WeakMap();
+    function geometry(c) {
+      // Repairs may reuse the chain object. Fitters replace their segment or
+      // flattened arrays when they change geometry; intersection refinement
+      // preserves the commands while replacing the polyline and its budget.
+      const previous=paths.get(c.segments);
+      if(previous&&previous.source===c.flat&&previous.tolerance===c.flatTolerance)return previous;
+      let flat=c.flat,uncertainAt=null;
+      if(faces.length&&c.segments.some(s=>s.type!=='L')) {
+        const check=(points,first,error)=>{
+          for(let i=first+1;i<points.length&&!uncertainAt;i++) {
+            const a=points[i-1],b=points[i];
+            const margin=error+32*Number.EPSILON*Math.max(1,Math.abs(a.x),Math.abs(a.y),Math.abs(b.x),Math.abs(b.y));
+            // For oblique chords, their axis-aligned bounds can span many distant points.
+            // The two sign-extreme corners of the padded box suffice to test its line.
+            const forwardX=b.x>a.x,forwardY=b.y>a.y,pad=2*margin;
+            const overlaps=a.x===b.x||a.y===b.y?null:box=>
+              orientationSign(a,b,{x:forwardY?box.maxX+pad:box.minX-pad,y:forwardX?box.minY-pad:box.maxY+pad})<=0&&
+              orientationSign(a,b,{x:forwardY?box.minX-pad:box.maxX+pad,y:forwardX?box.maxY+pad:box.minY-pad})>=0;
+            query(Math.min(a.x,b.x)-margin,Math.min(a.y,b.y)-margin,Math.max(a.x,b.x)+margin,Math.max(a.y,b.y)+margin,item=>{
+              if(segmentDistance(item.p,a,b)>margin)return false;
+              uncertainAt=item.p;return true;
+            },overlaps);
+          }
+        };
+        // A chord can change winding only for points in its error envelope.
+        // Use an independent ownership polyline so trials never alter accepted
+        // intersection records or junction rays. Straight commands have no tube.
+        flatten(c.segments,c.flatTolerance,check);
+        if(uncertainAt&&c.flatTolerance>.001){uncertainAt=null;flat=flatten(c.segments,.001,check);}
+      }
+      const result={flat,uncertainAt,source:c.flat,tolerance:c.flatTolerance};
+      paths.set(c.segments,result);return result;
+    }
+    index={query,geometry};ownershipIndexes.set(faces,index);return index;
+  }
+  function createJointOwnershipValidator(g,faces) {
+    const index=ownershipIndex(faces),accepted=g.chains.map(index.geometry);
     // Cache exact per-ring area and points. Recompute complete affected rings
     // with the existing arithmetic, rather than accumulating area deltas that
     // could change the sign of a nearly collapsed face through cancellation.
     const records=[],rings=faces.map(()=>[]),route=new Int32Array(g.chains.length*2).fill(-1);
     for(const face of faces)for(let ring=0;ring<g.loops[face.id].length;ring++) {
-      const edges=g.loops[face.id][ring],points=ringPoints(edges,g.chains,'flat'),id=records.length;
+      const edges=g.loops[face.id][ring],points=ringPoints(edges,accepted,'flat'),id=records.length;
       records.push({id,face:face.id,ring,edges,points,area:area(points),raw:null});rings[face.id].push(id);
       for(const edge of edges)route[edge]=id;
     }
     const updateRings=replacements=>{
-      const affected=new Set(),chains=g.chains.slice();
+      const affected=new Set(),paths=accepted.slice();
       for(const [id,c] of replacements) {
-        chains[id]=c;
+        paths[id]=index.geometry(c);
         for(const half of [id*2,id*2+1])if(route[half]>=0)affected.add(route[half]);
       }
       const updates=new Map();
-      for(const id of affected){const points=ringPoints(records[id].edges,chains,'flat');updates.set(id,{points,area:area(points)});}
-      return {updates,chains};
+      for(const id of affected){const points=ringPoints(records[id].edges,paths,'flat');updates.set(id,{points,area:area(points)});}
+      return {updates,paths};
     };
     let last=null;
     const check=replacements=>{
-      const {updates,chains}=updateRings(replacements),changed=[],points=new Map(),bad=new Set();
+      const {updates,paths}=updateRings(replacements),changed=[],points=new Map(),bad=new Set();
       last={replacements,updates};
       const affectedFaces=new Set([...updates.keys()].map(id=>records[id].face));
       for(const face of affectedFaces) {
         const signed=rings[face].reduce((sum,id)=>sum+(updates.get(id)||records[id]).area,0);
         if(signed<=1e-8)for(const id of rings[face])for(const edge of records[id].edges)bad.add(edge>>1);
       }
-      for(const [id,trial] of replacements) {
-        const old=g.chains[id];if(old===trial||old.flat===trial.flat)continue;
+      for(const [id,c] of replacements) {
+        const old=accepted[id].flat,trial=paths[id].flat;
+        if(paths[id].uncertainAt)bad.add(id);
+        if(old===trial)continue;
         const box={minX:Infinity,minY:Infinity,maxX:-Infinity,maxY:-Infinity};
-        for(const path of [old.flat,trial.flat])for(const p of path){box.minX=Math.min(box.minX,p.x);box.minY=Math.min(box.minY,p.y);box.maxX=Math.max(box.maxX,p.x);box.maxY=Math.max(box.maxY,p.y);}
-        changed.push({old,trial});collect(index,box,points);
+        for(const path of [old,trial])for(const p of path){box.minX=Math.min(box.minX,p.x);box.minY=Math.min(box.minY,p.y);box.maxX=Math.max(box.maxX,p.x);box.maxY=Math.max(box.maxY,p.y);}
+        changed.push({c,old,trial,minY:box.minY,maxY:box.maxY});
+        index.query(box.minX,box.minY,box.maxX,box.maxY,item=>{points.set(item.id,item);return false;});
       }
       for(const {p,face:owner} of points.values()) {
         const parity=new Set();
-        // Use the same direction as each face ring. Summed open-chain crossing
-        // changes equal the ring's parity change: endpoint connectors cancel
-        // across the complete replacement set. Evaluate every changed chain at
-        // each queried point, including chains whose own bounds exclude it, so
-        // those cancellations are retained at moved junctions.
-        for(const {old,trial} of changed)for(const [face,reversed] of [[old.right,false],[old.left,true]]) {
-          if(face<0||inside(p,old.flat,reversed)===inside(p,trial.flat,reversed))continue;
-          if(parity.has(face))parity.delete(face);else parity.add(face);
+        // Endpoint connectors cancel across a complete set of replacements.
+        // A changed open path toggles both incident faces. Evaluate it even
+        // outside its horizontal bounds so moved junctions cancel correctly.
+        for(const {c,old,trial,minY,maxY} of changed)if(p.y>=minY&&p.y<maxY&&inside(p,old)!==inside(p,trial)) {
+          for(const face of [c.right,c.left])if(face>=0){
+            if(parity.has(face))parity.delete(face);else parity.add(face);
+          }
         }
         if(!parity.size)continue;
         const owners=new Set([owner]);
         for(const face of parity){if(owners.has(face))owners.delete(face);else owners.add(face);}
         // Match the full validator's raw-band attribution, including unchanged
-        // interfaces in a loop. This preserves its ranked-alternative decisions.
+        // interfaces in a loop. Diagnostic blame does not identify every
+        // proposal that must be retried after a joint rejection.
         let found=false;
         for(const face of new Set([owner,...[...owners].sort((a,b)=>a-b)]))for(const id of rings[face]) {
           const record=records[id],candidate=(updates.get(id)||record).points;
@@ -2918,7 +3539,8 @@ function createTracer() {
           if(inside(p,candidate)===inside(p,record.raw))continue;
           let localized=false;
           for(const edge of record.edges) {
-            const c=chains[edge>>1];if(insideSwept(p,c.raw,c.flat)){bad.add(c.id);localized=true;}
+            const id=edge>>1,c=replacements.get(id)||g.chains[id];
+            if(insideSwept(p,c.raw,paths[id].flat)){bad.add(id);localized=true;}
           }
           if(!localized)for(const edge of record.edges)bad.add(edge>>1);
           found=true;
@@ -2932,53 +3554,74 @@ function createTracer() {
       commit(replacements) {
         const updates=last?.replacements===replacements?last.updates:updateRings(replacements).updates;
         for(const [id,value] of updates){records[id].points=value.points;records[id].area=value.area;}
+        for(const [id,c] of replacements)accepted[id]=index.geometry(c);
         last=null;
       },
     };
   }
   function createJointFitBatch(g,faces) {
-    // Proposals retain their own chain and node objects until the complete
-    // graph validates. Disjoint batches avoid repeating global ownership and
-    // intersection work for every local fit; a rejected fit never mutates g.
-    // Call prepare before reading affected chains. A moved node's proposal
-    // includes all incident chains with one shared trial node object.
+    // Keep proposals detached until the complete graph validates. prepare()
+    // flushes overlapping reservations before another proposal reads a chain.
     let pending=[],pendingIds=new Set(),accepted=0,intersections=null,ownership=null;
     function flush() {
-      let remaining=pending;
+      const groups=pending;
       pending=[];pendingIds=new Set();
-      while(remaining.length) {
+      const admitted=new Set(),exhausted=new Set(),failedPreferred=new Map();
+      const advance=entry=>{
+        const group=entry.group;
+        if(exhausted.has(group))return null;
+        const trial=group.next?.();
+        if(!trial){exhausted.add(group);return null;}
+        for(const id of trial.replacements.keys())if(!group.ids.has(id))throw Error('Joint-fit alternative exceeds reserved chains');
+        return {group,trial};
+      };
+      const tryCommit=entries=>{
         const replacements=new Map();
-        for(const proposal of remaining)for(const [id,c] of proposal.replacements)replacements.set(id,c);
+        for(const {trial} of entries)for(const [id,c] of trial.replacements)replacements.set(id,c);
         const candidate={...g,chains:g.chains.map(c=>replacements.get(c.id)||c)};
-        // Refinement mutates chains. Keep it disabled for isolated proposals;
-        // unresolved proximity is a rejection under the existing graph gates.
+        // Refinement mutates chains; isolated proposals must use the ordinary
+        // graph gates without changing either their accepted neighbors or budget.
         intersections??=createIntersectionValidator(g);
         ownership??=createJointOwnershipValidator(g,faces);
         const validation=validate(candidate,faces,false,false,{intersections:intersections.validate(replacements),ownership:ownership.validate(replacements)});
-        if(validation.ok) {
-          for(const proposal of remaining)for(const [id,p] of proposal.positions)g.nodes.get(id).p=p;
-          for(const [id,c] of replacements) {
-            c.a=g.nodes.get(c.a.id);c.b=g.nodes.get(c.b.id);g.chains[id]=c;
-          }
-          intersections.commit(replacements);
-          ownership.commit(replacements);
-          accepted+=remaining.length;
-          return;
+        if(!validation.ok) {
+          if(entries.length===1&&entries[0].trial===entries[0].group)failedPreferred.set(entries[0].group,accepted);
+          return validation;
         }
+        for(const {trial} of entries)for(const [id,p] of trial.positions)g.nodes.get(id).p=p;
+        for(const [id,c] of replacements) {
+          c.a=g.nodes.get(c.a.id);c.b=g.nodes.get(c.b.id);g.chains[id]=c;
+        }
+        intersections.commit(replacements);ownership.commit(replacements);
+        for(const {group} of entries)admitted.add(group);
+        accepted+=entries.length;
+        return validation;
+      };
+      // Preserve cooperative preferred fits and alternatives: a boundary move
+      // can become valid only when a disjoint neighboring boundary moves too.
+      let remaining=groups.map(group=>({group,trial:group}));
+      while(remaining.length) {
+        const validation=tryCommit(remaining);if(validation.ok)break;
         const survivors=[];let advanced=false;
-        for(const proposal of remaining) {
-          if(![...proposal.replacements.keys()].some(id=>validation.bad.has(id))) {survivors.push(proposal);continue;}
+        for(const entry of remaining) {
+          if(![...entry.trial.replacements.keys()].some(id=>validation.bad.has(id))){survivors.push(entry);continue;}
           advanced=true;
-          const alternative=proposal.next?.();
-          if(alternative) {
-            for(const id of alternative.replacements.keys())if(!proposal.ids.has(id))throw Error('Joint-fit alternative exceeds reserved chains');
-            survivors.push({...alternative,next:proposal.next,ids:proposal.ids});
-          }
+          const alternative=advance(entry);if(alternative)survivors.push(alternative);
         }
-        // A retry consumes at least one finite ranked recipe or drops an
-        // exhausted proposal. Unattributed failure keeps the accepted graph.
-        if(!advanced)return;
+        if(!advanced)break;
         remaining=survivors;
+      }
+      // Joint rejection need not disprove each group alone, and raw-band
+      // attribution may name only an unchanged chain. Reconsider omitted
+      // preferred fits against the accepted graph, then any unconsumed ranks.
+      // Never undo an admitted group or retain a history of full trial geometry.
+      for(const group of groups)if(!admitted.has(group)) {
+        let entry={group,trial:group};
+        if(failedPreferred.get(group)===accepted)entry=advance(entry);
+        while(entry) {
+          if(tryCommit([entry]).ok)break;
+          entry=advance(entry);
+        }
       }
     }
     return {
@@ -3131,7 +3774,7 @@ function createTracer() {
             trial.segments.some((segment,i)=>i&&!same(trial.segments[i-1].b,segment.a))){ok=false;break;}
           if(!positions.has(c.a.id)&&!tangentsAgree(trial.segments[0],segmentTangent(c.segments[0],true),null)||
             !positions.has(c.b.id)&&!tangentsAgree(trial.segments[trial.segments.length-1],null,segmentTangent(c.segments[c.segments.length-1],false))){ok=false;break;}
-          if(trial.exact||trial.sampleFallback||!bidirectionalError(c.samples,trial.flat,Math.min(tol,c.fitTolerance))||!clearancePreserved(c.samples,trial.flat,Math.min(tol,c.fitTolerance))){ok=false;break;}
+          if(trial.exact||trial.sampleFallback||!bidirectionalError(c.samples,trial.flat,Math.min(tol,c.fitTolerance))||!clearancePreserved(c.samples,trial.flat,c.clearanceTolerance)){ok=false;break;}
           replacements.set(c.id,trial);
         }
         if(!ok)continue;
@@ -3148,8 +3791,8 @@ function createTracer() {
   function prepareJunctionTerminal(c,start,node) {
     // This split and its source window are independent of the trial tangent.
     // Retain them once while evaluating all candidate angles at this node.
-    const original=start?c.segments:c.segments.slice().reverse().map(reverse),suffix=[];
-    let length=0,anchor=null;
+    const original=start?c.segments:c.segments.slice().reverse().map(reverse);
+    let length=0,anchor=null,suffix=[];
     const interpolate=(a,b,t)=>point(a.x+(b.x-a.x)*t,a.y+(b.y-a.y)*t);
     for(let index=0;index<original.length;index++) {
       const s=original[index];
@@ -3170,12 +3813,15 @@ function createTracer() {
         } else {
           const a=interpolate(s.a,s.c1,t),b=interpolate(s.c1,s.c2,t),d=interpolate(s.c2,s.b,t);
           const e=interpolate(a,b,t),f=interpolate(b,d,t);anchor=interpolate(e,f,t);
-          suffix.push({type:'C',a:anchor,c1:f,c2:d,b:s.b});
+          const retained={type:'C',a:anchor,c1:f,c2:d,b:s.b};
+          // Rounding the subdivision controls can introduce a tiny crossing.
+          if(cubicSelfIntersects(retained))return null;
+          suffix.push(retained);
         }
-        suffix.push(...original.slice(index+1));break;
+        suffix=suffix.concat(original.slice(index+1));break;
       }
       anchor=s.b;
-      if(length>=8||index===original.length-1){suffix.push(...original.slice(index+1));break;}
+      if(length>=8||index===original.length-1){suffix=original.slice(index+1);break;}
     }
     const source=start?c.samples:c.samples.slice().reverse();
     let cut=source.length-1;
@@ -3197,16 +3843,29 @@ function createTracer() {
     const spliceTangent=suffix.length?segmentTangent(suffix[0],true):segmentTangent(original[original.length-1],false);
     const otherTangent=segmentTangent(c.segments[start?c.segments.length-1:0],!start);
     const scoringSamples=c.samples.filter(p=>dist(p,node)<=8);
-    return {c,start,points,suffix,spliceTangent,otherTangent,scoringSamples};
+    // Keep the suffix in output order. Moved-node trials copy this prepared
+    // record, so share its lazy flattening across their angle candidates.
+    if(!start)suffix=suffix.reverse().map(reverse);
+    let flat;
+    const flatSuffix=()=>{
+      if(!flat){flat=flatten(suffix,.0125);if(start)flat=flat.slice(1);}
+      return flat;
+    };
+    return {c,start,points,suffix,flatSuffix,spliceTangent,otherTangent,scoringSamples};
   }
   function fitJunctionTerminal(prepared,tangent,tol) {
     const {c,start,points,suffix,spliceTangent:tb}=prepared;
     const ta=start?tangent:{x:-tangent.x,y:-tangent.y};
     const fitted=fitOpen(points,tol,ta,tb,c.preserveStraight);
     if(!fitted.length||!tangentsAgree(fitted[0],ta,null)||!tangentsAgree(fitted[fitted.length-1],null,tb))return null;
-    const segments=fitted.concat(suffix),trial={...c,segments:start?segments:segments.reverse().map(reverse),primitive:null};
+    const terminal=start?fitted:fitted.reverse().map(reverse);
+    const segments=start?terminal.concat(suffix):suffix.concat(terminal),trial={...c,segments,primitive:null};
     trial[start?'tangentA':'tangentB']=tangent;trial[start?'repairTangentA':'repairTangentB']=null;
-    trial.flat=flatten(trial.segments,.0125);trial.flatTolerance=.0125;
+    const local=flatten(terminal,.0125);
+    if(!suffix.length)trial.flat=local;
+    else if(start)trial.flat=local.concat(prepared.flatSuffix());
+    else trial.flat=prepared.flatSuffix().concat(local.slice(1));
+    trial.flatTolerance=.0125;
     return trial;
   }
   function junctionNormalPosition(g,a,b,node,budget) {
@@ -3234,6 +3893,7 @@ function createTracer() {
     const key=e.start?'a':'b',from=s[key],to=node.p;s[key]=to;
     if(s.type==='C') {
       const control=e.start?'c1':'c2',p=s[control];s[control]=point(p.x+to.x-from.x,p.y+to.y-from.y);
+      if(cubicSelfIntersects(s))return null;
     }
     // Translating a cubic's first control retains its far tangent. A terminal
     // line has no control to translate, so its new direction also changes the
@@ -3266,12 +3926,14 @@ function createTracer() {
       batch.prepare(entries.map(e=>e.id));
       const node=entries[0].node;
       if(node.locked)continue;
-      const arms=entries.map(e=>{
-        const c=g.chains[e.id],points=e.start?c.samples:c.samples.slice().reverse();
-        const q=sampleOffset(points,0,6,false),extent=dist(q,node.p);
-        return {...e,c,points,extent,direction:unit(q.x-node.p.x,q.y-node.p.y)};
-      });
+      const arms=entries.map(e=>({...e,c:g.chains[e.id]}));
       if(arms.some(e=>e.c.exact||e.c.sampleFallback||e.c.guide||e.c.curveGuide||e.c.sharedLineFit))continue;
+      for(const e of arms) {
+        const samples=e.c.samples,last=samples.length-1;
+        const q=sampleOffset(samples,e.start?0:last,e.start?6:-6,false);
+        e.extent=dist(q,node.p);
+        e.direction=unit(q.x-node.p.x,q.y-node.p.y);
+      }
       let pair=null,best=-.95;
       for(let i=0;i<arms.length;i++)for(let j=i+1;j<arms.length;j++) {
         const a=arms[i],b=arms[j],dot=a.direction.x*b.direction.x+a.direction.y*b.direction.y;
@@ -3285,7 +3947,11 @@ function createTracer() {
         segmentTangent(e.c.segments[i-1],false).y*segmentTangent(s,true).y<Math.cos(.08));
       if(ta.x*tb.x+ta.y*tb.y<-Math.cos(.08)&&!nearTurn(a)&&!nearTurn(b))continue;
       const local=e=>{
-        const out=[];for(const p of e.points){out.push(p);if(dist(p,node.p)>=8)break;}return out;
+        const out=[],samples=e.c.samples,step=e.start?1:-1;
+        for(let i=e.start?0:samples.length-1;i>=0&&i<samples.length;i+=step) {
+          const p=samples[i];out.push(p);if(dist(p,node.p)>=8)break;
+        }
+        return out;
       };
       const left=local(a).reverse(),right=local(b),source=left.concat(right.slice(1));
       const limit=Math.min(tol,a.c.fitTolerance,b.c.fitTolerance);
@@ -3305,16 +3971,20 @@ function createTracer() {
       }
       for(const e of [a,b])e.terminal=prepareJunctionTerminal(e.c,e.start,node.p);
       if(!a.terminal||!b.terminal)continue;
-      const third=arms.find(e=>e!==a&&e!==b),positions=[node.p];
+      const third=arms.find(e=>e!==a&&e!==b);
+      // The third arm depends only on node position. All angle recipes share
+      // this detached branch while the batch reserves every incident chain.
+      const positions=[{trialNode:node,branch:null}];
       const position=junctionNormalPosition(g,a,b,node,Math.min(tol,...arms.map(e=>e.c.fitTolerance)));
-      if(position)positions.unshift(position);
-      const materialize=(position,angle)=>{
-        const tangent={x:Math.cos(angle),y:Math.sin(angle)},replacements=new Map(),moved=!same(position,node.p),trialNode=moved?{...node,p:position}:node;let ok=true;
-        if(moved) {
-          const branch=transportJunctionTerminal(third,trialNode),limit=Math.min(tol,third.c.fitTolerance);
-          if(!branch||!bidirectionalError(third.c.samples,branch.flat,limit)||!clearancePreserved(third.c.samples,branch.flat,limit))return null;
-          replacements.set(third.id,branch);
-        }
+      if(position) {
+        const trialNode={...node,p:position};
+        const branch=transportJunctionTerminal(third,trialNode),limit=Math.min(tol,third.c.fitTolerance);
+        if(branch&&bidirectionalError(third.c.samples,branch.flat,limit)&&clearancePreserved(third.c.samples,branch.flat,third.c.clearanceTolerance))
+          positions.unshift({trialNode,branch});
+      }
+      const materialize=({trialNode,branch},angle)=>{
+        const position=trialNode.p,moved=!!branch,tangent={x:Math.cos(angle),y:Math.sin(angle)},replacements=new Map();let ok=true;
+        if(moved)replacements.set(third.id,branch);
         for(const e of [a,b]) {
           const sign=(e===a?1:-1)*(e.start?1:-1),constraint={x:tangent.x*sign,y:tangent.y*sign};
           const prepared=moved?{...e.terminal,c:{...e.c,[e.start?'a':'b']:trialNode},points:[position,...e.terminal.points.slice(1)]}:e.terminal;
@@ -3324,7 +3994,7 @@ function createTracer() {
           const terminal=trial.segments[e.start?0:trial.segments.length-1];
           if(trial.exact||trial.sampleFallback||!tangentsAgree(terminal,e.start?constraint:null,e.start?null:constraint)||
             !tangentsAgree(trial.segments[e.start?trial.segments.length-1:0],e.start?null:other,e.start?other:null)||
-            !bidirectionalError(e.c.samples,trial.flat,Math.min(tol,e.c.fitTolerance))||!clearancePreserved(e.c.samples,trial.flat,Math.min(tol,e.c.fitTolerance))) {ok=false;break;}
+            !bidirectionalError(e.c.samples,trial.flat,Math.min(tol,e.c.fitTolerance))||!clearancePreserved(e.c.samples,trial.flat,e.c.clearanceTolerance)) {ok=false;break;}
           for(let i=1;i<trial.segments.length;i++)if(
             segmentTangent(trial.segments[i-1],false).x*segmentTangent(trial.segments[i],true).x+
             segmentTangent(trial.segments[i-1],false).y*segmentTangent(trial.segments[i],true).y<Math.cos(.08)) {
@@ -3340,26 +4010,28 @@ function createTracer() {
           replacements.set(e.id,trial);
         }
         if(!ok)return null;
+        return replacements;
+      };
+      // Keep only ranked recipes while batches are pending. Full trial chains
+      // are materialized lazily, one alternative per node at a time.
+      const recipes=[];
+      // Ranking belongs to this pass; replayed recipes need only their geometry.
+      for(const position of positions)for(const angle of angles) {
+        const replacements=materialize(position,angle);
+        if(!replacements)continue;
         let score=0;
         for(const e of [a,b]) {
           const trial=replacements.get(e.id),points=e.terminal.scoringSamples;
           score+=points.reduce((sum,p)=>sum+sq(nearestPolyline(p,trial.flat)),0)/points.length;
         }
-        return {replacements,score,positions:moved?new Map([[node.id,trialNode.p]]):new Map()};
-      };
-      // Keep only ranked recipes while batches are pending. Full trial chains
-      // are materialized lazily, one alternative per node at a time.
-      const recipes=[];
-      for(const position of positions)for(const angle of angles) {
-        const proposal=materialize(position,angle);
-        if(proposal)recipes.push({position,angle,score:proposal.score});
+        recipes.push({position,angle,score});
       }
       recipes.sort((a,b)=>a.score-b.score);
       let cursor=0;
       const next=()=>{
         while(cursor<recipes.length) {
-          const recipe=recipes[cursor++],proposal=materialize(recipe.position,recipe.angle);
-          if(proposal)return proposal;
+          const {position,angle}=recipes[cursor++],replacements=materialize(position,angle);
+          if(replacements)return {replacements,positions:position.branch?new Map([[node.id,position.trialNode.p]]):new Map()};
         }
         return null;
       };
@@ -3374,7 +4046,7 @@ function createTracer() {
     for(const n of g.nodes.values()){n.p=exact?n.original:n.evidence||n.original;n.locked=false;}
     for(const c of g.chains){
       c.guide=null;c.curveGuide=null;c.guideKind=null;c.primitive=null;c.retry=0;c.tangentA=null;c.tangentB=null;c.repairTangentA=null;c.repairTangentB=null;
-      c.detailTolerance=tol;
+      c.detailTolerance=tol;c.clearanceTolerance=null;
       c.preserveStraight=g.preserveDetails&&!exact&&c.samples!==c.raw;
       if(g.preserveDetails&&!exact) {
         // Opposite boundaries can each consume their error allowance. Limit
@@ -3389,30 +4061,37 @@ function createTracer() {
         }
       }
     }
-    const guideCount=guides&&!exact?installPolygonGuides(g,faces,tol):0;
-    g.primitiveGuides=guides&&!exact&&g.smoothJunctions?installPrimitiveGuides(g,faces,tol):0;
+    const primitiveFits=guides&&!exact&&g.smoothJunctions?new Map():null;
+    const guideCount=guides&&!exact?installPolygonGuides(g,faces,tol,primitiveFits):0;
+    g.primitiveGuides=primitiveFits?installPrimitiveGuides(g,faces,tol,primitiveFits):0;
     g.junctionJoins=!exact&&g.smoothJunctions?installJunctionTangents(g):0;
     for(const c of g.chains)fitChain(c,tol,exact);
     return guideCount;
   }
   function repairGraph(g,faces,tol,progress) {
     let validation=validate(g,faces),passes=0,globalExactFallback=false;
-    const repaired=new Set();
+    const repaired=new Set();let incident;
     // Retry only implicated interfaces. One tiny feature must not force every
     // unrelated circle and smooth curve in the document down to raster stairs.
     while(!validation.ok&&passes<12) {
       passes++;
-      const affected=new Set(validation.bad),reset=new Set();let changed=true;
-      while(changed) {
-        changed=false;
-        for(const id of affected) {
-          const c=g.chains[id];
-          if(!c.freeLoop)for(const n of [c.a,c.b])if(!same(n.p,n.original)&&!reset.has(n.id)){
-            reset.add(n.id);changed=true;
+      const affected=new Set(validation.bad),reset=new Set();
+      // Endpoints keep their identities throughout repair. Build their index
+      // only when a displaced node requires neighboring chains to be reached.
+      for(const id of affected) {
+        const c=g.chains[id];if(c.freeLoop)continue;
+        for(const n of [c.a,c.b]) {
+          if(same(n.p,n.original)||reset.has(n.id))continue;
+          reset.add(n.id);
+          if(!incident) {
+            incident=new Map();
+            for(const chain of g.chains)if(!chain.freeLoop)for(const endpoint of [chain.a,chain.b]) {
+              let ids=incident.get(endpoint.id);
+              if(!ids){ids=[];incident.set(endpoint.id,ids);}
+              ids.push(chain.id);
+            }
           }
-        }
-        for(const c of g.chains)if(!c.freeLoop&&(reset.has(c.a.id)||reset.has(c.b.id))&&!affected.has(c.id)){
-          affected.add(c.id);changed=true;
+          for(const id of incident.get(n.id))affected.add(id);
         }
       }
       for(const id of reset){const n=g.nodes.get(id);n.p=n.original;n.locked=false;}
@@ -3432,11 +4111,42 @@ function createTracer() {
     }
     return {validation,repairPasses:passes,repairedChains:repaired.size,globalExactFallback};
   }
+  function orientationSign(a,b,c) {
+    const dx=b.x-a.x,dy=b.y-a.y,cx=c.x-a.x,cy=c.y-a.y;
+    // Zero factors give the exact sign without multiplication, even at the
+    // limits of binary64. Shared endpoints and raster axes take these paths.
+    if(dx===0||cy===0)return -Math.sign(dy)*Math.sign(cx)||0;
+    if(dy===0||cx===0)return Math.sign(dx)*Math.sign(cy);
+    if(equalCoordinates(b,c))return 0;
+    const left=dx*cy,right=dy*cx,det=left-right;
+    // Each product includes two rounded coordinate differences. Bound their
+    // combined error and the final subtraction, including subnormal products.
+    const error=8*Number.EPSILON*(Math.abs(left)+Math.abs(right))+8*Number.MIN_VALUE;
+    if(Math.abs(det)>error)return Math.sign(det);
+    const [ax,ay,bx,by,px,py]=scaledIntegers([a.x,a.y,b.x,b.y,c.x,c.y]);
+    const exact=(bx-ax)*(py-ay)-(by-ay)*(px-ax);
+    return exact>0n?1:exact<0n?-1:0;
+  }
   function segmentConflict(a,b,c,d,allowEndpoint=false) {
     const tol=1e-8;
-    if(Math.max(a.x,b.x)<Math.min(c.x,d.x)-tol||Math.max(c.x,d.x)<Math.min(a.x,b.x)-tol||Math.max(a.y,b.y)<Math.min(c.y,d.y)-tol||Math.max(c.y,d.y)<Math.min(a.y,b.y)-tol)return false;
+    const minX=Math.min(a.x,b.x),maxX=Math.max(a.x,b.x),minY=Math.min(a.y,b.y),maxY=Math.max(a.y,b.y);
+    if(maxX<Math.min(c.x,d.x)-tol||Math.max(c.x,d.x)<minX-tol||maxY<Math.min(c.y,d.y)-tol||Math.max(c.y,d.y)<minY-tol)return false;
+    const cSide=orientationSign(a,b,c),dSide=orientationSign(a,b,d);
+    if(cSide*dSide<0&&orientationSign(c,d,a)*orientationSign(c,d,b)<=0)return true;
+    // A true T contact is forbidden even when it is extremely close to an
+    // allowed vertex. The metric near-contact allowance below is separate.
+    if(cSide===0&&c.x>=minX&&c.x<=maxX&&c.y>=minY&&c.y<=maxY&&
+      (!allowEndpoint||(!equalCoordinates(c,a)&&!equalCoordinates(c,b))))return true;
+    if(dSide===0&&d.x>=minX&&d.x<=maxX&&d.y>=minY&&d.y<=maxY&&
+      (!allowEndpoint||(!equalCoordinates(d,a)&&!equalCoordinates(d,b))))return true;
+    if(cSide===0&&dSide===0&&!equalCoordinates(a,b)) {
+      const axis=a.x===b.x?'y':'x';
+      const lo=Math.max(Math.min(a[axis],b[axis]),Math.min(c[axis],d[axis]));
+      const hi=Math.min(Math.max(a[axis],b[axis]),Math.max(c[axis],d[axis]));
+      if(lo<hi||(!allowEndpoint&&lo===hi))return true;
+    }
+    // Keep the existing distance and area allowances for near contacts.
     const ab1=cross(a,b,c),ab2=cross(a,b,d),cd1=cross(c,d,a),cd2=cross(c,d,b);
-    if(((ab1>tol&&ab2<-tol)||(ab1<-tol&&ab2>tol))&&((cd1>tol&&cd2<-tol)||(cd1<-tol&&cd2>tol)))return true;
     const touches=[];
     if(Math.abs(ab1)<=tol&&segmentDistance(c,a,b)<=tol)touches.push(c);
     if(Math.abs(ab2)<=tol&&segmentDistance(d,a,b)<=tol)touches.push(d);
@@ -3448,19 +4158,22 @@ function createTracer() {
     return touches.some(p=>!((same(p,a)||same(p,b))&&(same(p,c)||same(p,d))))||
       (touches.some(p=>dist(p,touches[0])>tol));
   }
-  function inside(p,poly,reversed=false) {
+  function crossesRay(p,a,b) {
+    if((a.y>p.y)===(b.y>p.y))return false;
+    if(p.x<Math.min(a.x,b.x))return true;
+    if(p.x>=Math.max(a.x,b.x))return false;
+    const side=orientationSign(a,b,p);
+    return b.y>a.y?side>0:side<0;
+  }
+  function inside(p,poly) {
     let yes=false;
     const scan=(lo,hi)=>{
-      for(let i=lo+1;i<=hi;i++){
-        const a=poly[reversed?i:i-1],b=poly[reversed?i-1:i];
-        if((a.y>p.y)!==(b.y>p.y)&&p.x<(b.x-a.x)*(p.y-a.y)/(b.y-a.y)+a.x)yes=!yes;
-      }
+      for(let i=lo+1;i<=hi;i++)if(crossesRay(p,poly[i-1],poly[i]))yes=!yes;
     };
     if(poly.length<80)scan(0,poly.length-1);
     else {
       // Reuse the distance-query tree. A horizontal ray cannot cross an edge
-      // whose complete y interval lies above or below the query; the exact
-      // directed-edge test, including its endpoint convention, stays the same.
+      // whose half-open vertical interval excludes the query.
       const visit=n=>{
         if(p.y<n.minY||p.y>=n.maxY)return;
         if(!n.left)scan(n.lo,n.hi);else{visit(n.left);visit(n.right);}
@@ -3472,9 +4185,9 @@ function createTracer() {
   function insideSwept(p,raw,flat) {
     // Walk the same closed band as raw + reversed fit + raw start. Avoid
     // copying long contours for every displaced ownership witness.
-    let yes=inside(p,raw)!==inside(p,flat,true);
+    let yes=inside(p,raw)!==inside(p,flat);
     for(const [a,b] of [[raw[raw.length-1],flat[flat.length-1]],[flat[0],raw[0]]])
-      if((a.y>p.y)!==(b.y>p.y)&&p.x<(b.x-a.x)*(p.y-a.y)/(b.y-a.y)+a.x)yes=!yes;
+      if(crossesRay(p,a,b))yes=!yes;
     return yes;
   }
   function witnesses(ids,w,h,faces,preserveDetails=false,rgb=null,palette=[],noise=0,g=null) {
@@ -3518,51 +4231,462 @@ function createTracer() {
           }
           return depth;
         };
+        const needsDepth=id=>id>=0&&faces[id].color>=0&&!faces[id].omit&&faces[id].needsLocalDepth;
+        // Starting at a boundary pixel, four unit inward steps reach only
+        // integer depths 0..4. Count them instead of retaining and sorting edges.
+        const percentile=bins=>{
+          const total=bins.reduce((sum,count)=>sum+count,0);
+          if(!total)return null;
+          let rank=Math.floor((total-1)*.2);
+          for(let depth=0;depth<bins.length;depth++) {
+            rank-=bins[depth];if(rank<0)return depth;
+          }
+        };
         for(const c of g.chains) {
-          const local=[[],[]];
+          const right=needsDepth(c.right),left=needsDepth(c.left);
+          if(!right&&!left)continue;
+          const local=[[0,0,0,0,0],[0,0,0,0,0]];
           for(let i=1;i<c.raw.length;i++) {
             const a=c.raw[i-1],b=c.raw[i],mx=(a.x+b.x)/2,my=(a.y+b.y)/2,nx=a.y-b.y,ny=b.x-a.x;
-            if(c.right>=0&&faces[c.right].color>=0&&!faces[c.right].omit&&faces[c.right].needsLocalDepth) {
+            if(right) {
               const x=Math.floor(mx+.5*nx),y=Math.floor(my+.5*ny);
-              if(x>=0&&x<w&&y>=0&&y<h&&ids[y*w+x]===c.right)local[0].push(depthAt(x,y,c.right,nx,ny));
+              if(x>=0&&x<w&&y>=0&&y<h&&ids[y*w+x]===c.right)local[0][depthAt(x,y,c.right,nx,ny)]++;
             }
-            if(c.left>=0&&faces[c.left].color>=0&&!faces[c.left].omit&&faces[c.left].needsLocalDepth) {
+            if(left) {
               const x=Math.floor(mx-.5*nx),y=Math.floor(my-.5*ny);
-              if(x>=0&&x<w&&y>=0&&y<h&&ids[y*w+x]===c.left)local[1].push(depthAt(x,y,c.left,-nx,-ny));
+              if(x>=0&&x<w&&y>=0&&y<h&&ids[y*w+x]===c.left)local[1][depthAt(x,y,c.left,-nx,-ny)]++;
             }
           }
-          if(local.some(samples=>samples.length)) {
-            c.localDepth=local.map(samples=>{
-              if(!samples.length)return null;
-              samples.sort((a,b)=>a-b);
-              return samples[Math.floor((samples.length-1)*.2)];
-            });
-          }
+          const depths=local.map(percentile);
+          if(depths[0]!==null||depths[1]!==null)c.localDepth=depths;
         }
       }
     }
   }
-  function intersectionPair(c,i,isCurved,other,j,otherCurved) {
-    // Keep the full graph's chain/chord ordering even when an incremental
-    // query starts from the earlier chain. This also preserves numeric ties.
-    if(c.id<other.id||(c.id===other.id&&i<j))return intersectionPair(other,j,otherCurved,c,i,isCurved);
-    const p=c.flat,a=p[i-1],b=p[i],ta=other.flat[j-1],tb=other.flat[j];
-    const adjacent=c.id===other.id&&(Math.abs(i-j)===1||(c.closed&&((i===1&&j===p.length-1)||(j===1&&i===p.length-1))));
-    let allowed=adjacent;
-    if(c.id!==other.id&&(c.a===other.a||c.a===other.b||c.b===other.a||c.b===other.b)) {
-      for(const [u,pu] of [[c.a,p[0]],[c.b,p[p.length-1]]])for(const [v,pv] of [[other.a,other.flat[0]],[other.b,other.flat[other.flat.length-1]]])
-        if(u===v&&same(pu,pv)&&(same(a,pu)||same(b,pu))&&(same(ta,pv)||same(tb,pv)))allowed=true;
+  // Preserve command *occurrences* at the sparse boundaries of the flattened
+  // path. flatten and the junction splices retain each command-end object.
+  // An interior subdivision vertex has no entry on either side of its join.
+  const intersectionPaths=new WeakMap();
+  function intersectionGeometry(c) {
+    const saved=intersectionPaths.get(c.flat);
+    if(saved&&saved.segments===c.segments&&saved.tolerance===c.flatTolerance)return saved;
+    const p=c.flat,starts=new Map(),ends=new Map(),unsafe=new Set();
+    let first=0,last=0,cursor=0;
+    for(let index=0;index<c.segments.length;index++) {
+      const s=c.segments[index],begin=cursor;
+      if(!p[begin]||!equalCoordinates(p[begin],s.a)){unsafe.add(index);break;}
+      const constant=equalCoordinates(s.a,s.b)&&(s.type==='L'||
+        (s.type==='C'&&equalCoordinates(s.a,s.c1)&&equalCoordinates(s.a,s.c2)));
+      do {
+        cursor++;
+        if(cursor>=p.length){unsafe.add(index);break;}
+        if(equalCoordinates(p[cursor-1],p[cursor])&&!constant)unsafe.add(index);
+      } while(p[cursor]!==s.b);
+      if(cursor>=p.length)break;
+      if(constant)continue;
+      if(s.type==='C'&&cubicSelfIntersects(s))unsafe.add(index);
+      const occurrence={s,count:cursor-begin,tolerance:c.flatTolerance};
+      starts.set(begin+1,{occurrence,start:true});ends.set(cursor,{occurrence,start:false});
+      if(!first)first=begin+1;
+      last=cursor;
     }
-    if(segmentConflict(a,b,ta,tb,allowed))return 1;
-    if(!allowed&&(isCurved||otherCurved)&&Math.min(segmentDistance(a,ta,tb),segmentDistance(b,ta,tb),segmentDistance(ta,a,b),segmentDistance(tb,a,b))<
+    if(cursor!==Math.max(0,p.length-1))unsafe.add(Math.max(0,c.segments.length-1));
+    const result={segments:c.segments,tolerance:c.flatTolerance,starts,ends,first,last,unsafe};
+    intersectionPaths.set(p,result);return result;
+  }
+  function sectionPoints(part) {
+    if(part.points)return part.points;
+    const {s}=part.occurrence;
+    const points=s.type==='C'?[s.a,s.c1,s.c2,s.b]:[s.a,s.b];
+    return part.points=part.start?points:points.reverse();
+  }
+  function cubicTerminalScale(part) {
+    if(part.scale)return part.scale;
+    const {s,count,tolerance}=part.occurrence;
+    let a=s.a,h=s.c1,k=s.c2,b=s.b,scale=1;
+    // Replay the original flatness decisions in the original direction. Only
+    // the dyadic parameter is used below, never the rounded child controls.
+    if(count>1)while(scale<2**18&&Math.max(segmentDistance(h,a,b),segmentDistance(k,a,b))>tolerance) {
+      const mid=(p,q)=>({x:(p.x+q.x)/2,y:(p.y+q.y)/2});
+      const u=mid(a,h),v=mid(h,k),w=mid(k,b),f=mid(u,v),g=mid(v,w),m=mid(f,g);
+      if(part.start){h=u;k=f;b=m;}else{a=m;h=g;k=w;}
+      scale*=2;
+    }
+    return part.scale=scale;
+  }
+  // With the shared point at the origin, the convex hull of these rays
+  // contains every outgoing secant. A weak supporting line suffices when
+  // one open branch, including its far endpoint, is strictly on its side.
+  function separatedSigns(a,b) {
+    return (a.every(v=>v>=0)&&b.every(v=>v<=0)&&(a[a.length-1]>0||b[b.length-1]<0))||
+      (a.every(v=>v<=0)&&b.every(v=>v>=0)&&(a[a.length-1]<0||b[b.length-1]>0));
+  }
+  function polynomialHullsSeparate(a,b) {
+    const origin=a[0],left=a.slice(1),right=b.slice(1);
+    for(const axis of ['x','y'])if(separatedSigns(left.map(p=>p[axis]-origin[axis]),right.map(p=>p[axis]-origin[axis])))return true;
+    for(const end of [...left,...right]) {
+      if(equalCoordinates(origin,end))continue;
+      const side=p=>orientationSign(origin,end,p);
+      if(separatedSigns(left.map(side),right.map(side)))return true;
+    }
+    return false;
+  }
+  function integerSection(part,values) {
+    const points=sectionPoints(part);
+    const relative=points.slice(1).map((_,i)=>[values[2*i+2]-values[0],values[2*i+3]-values[1]]);
+    if(part.occurrence.s.type==='L')return relative;
+    // Exact controls on [0,1/k] in outgoing order, all multiplied by k³.
+    const k=BigInt(cubicTerminalScale(part)),j=k-1n,[a,b,c]=relative;
+    return [a.map(v=>v*k*k),a.map((v,i)=>(2n*j*v+b[i])*k),
+      a.map((v,i)=>3n*j*j*v+3n*j*b[i]+c[i])];
+  }
+  const exactInterval=v=>[v,v];
+  const addInterval=(a,b)=>[a[0]+b[0],a[1]+b[1]];
+  /** @param {bigint[]} a @param {bigint[]} b */
+  const subtractInterval=(a,b)=>[a[0]-b[1],a[1]-b[0]];
+  /** @param {bigint[]} a @param {bigint} k */
+  const scaleInterval=(a,k)=>k<0n?[a[1]*k,a[0]*k]:[a[0]*k,a[1]*k];
+  /** @param {bigint[]} a @param {bigint[]} b */
+  function multiplyInterval(a,b) {
+    const p=[a[0]*b[0],a[0]*b[1],a[1]*b[0],a[1]*b[1]];
+    let lo=p[0],hi=lo;for(const value of p){if(value<lo)lo=value;if(value>hi)hi=value;}
+    return [lo,hi];
+  }
+  /** @param {bigint} n @returns {bigint} */
+  function integerSqrt(n) {
+    if(n<=1n)return n;
+    let upper=1n<<BigInt(Math.ceil(n.toString(2).length/2));
+    for(;;){const next=(upper+n/upper)>>1n;if(next>=upper)return upper;upper=next;}
+  }
+  // A rotated ellipse needs only an enclosure of its quadratic form.
+  // Reduce the emitted degree angle before evaluating sin(2θ), cos(2θ).
+  // On |x| <= π/2 the omitted Taylor terms are below 3e-17. The absolute
+  // sum of terms is < 5; rounding the argument and 11 recurrences costs
+  // < 2e-13. Four units at 2^-43 also cover the final conversion.
+  /** @param {{angle:number}} s @param {bigint} rx @param {bigint} ry */
+  function ellipseMatrix(s,rx,ry) {
+    const x=ry*ry,y=rx*rx,deg=s.angle*180/Math.PI;
+    if(x===y)return {xx:exactInterval(x),xy:exactInterval(0n),yy:exactInterval(y),scale:1n};
+    if(!Number.isFinite(deg)||Math.abs(deg)>720)return null;
+    const quadrant=Math.round(deg/90),r=deg-90*quadrant,odd=Math.abs(quadrant)%2;
+    if(r===0)return {xx:exactInterval(odd?y:x),xy:exactInterval(0n),yy:exactInterval(odd?x:y),scale:1n};
+    if(Math.abs(r)===45) {
+      const diagonal=exactInterval(x+y),skew=(odd?-1n:1n)*(r<0?-1n:1n)*(x-y);
+      return {xx:diagonal,xy:exactInterval(skew),yy:diagonal,scale:2n};
+    }
+    const angle=r*Math.PI/90,z=-angle*angle,unit=2**43;
+    let st=angle,ct=1,sn=st,cs=ct;
+    for(let k=1;k<=11;k++){st*=z/((2*k)*(2*k+1));ct*=z/((2*k-1)*(2*k));sn+=st;cs+=ct;}
+    const bound=v=>[BigInt(Math.floor(v*unit))-4n,BigInt(Math.ceil(v*unit))+4n];
+    const factor=(odd?-1n:1n)*(x-y),diagonal=scaleInterval(bound(cs),factor);
+    const sum=exactInterval((x+y)*BigInt(unit));
+    return {xx:addInterval(sum,diagonal),xy:scaleInterval(bound(sn),factor),
+      yy:addInterval(sum,scaleInterval(diagonal,-1n)),scale:2n*BigInt(unit)};
+  }
+  /** @param {any} part @param {bigint[]} v */
+  function arcSection(part,v,exactRadical=false) {
+    const {s,count}=part.occurrence,[x,y,bx,by,rx,ry]=v,ex=bx-x,ey=by-y;
+    if(rx<=0n||ry<=0n||count<2||(!ex&&!ey))return null;
+    const matrix=ellipseMatrix(s,rx,ry);if(!matrix)return null;
+    const {xx,xy,yy,scale}=matrix,k=rx*ry*scale;
+    const hx=addInterval(scaleInterval(xx,ex),scaleInterval(xy,ey));
+    const hy=addInterval(scaleInterval(xy,ex),scaleInterval(yy,ey));
+    const d=addInterval(scaleInterval(hx,ex),scaleInterval(hy,ey));
+    if(d[0]<=0n)return null;
+    // SVG endpoint-to-center conversion. After radius correction kappa=0.
+    // The conic through 0 and e has quadratic matrix H and linear gradient
+    // -H e + sign(large==sweep) rx ry kappa J e, J(x,y)=(-y,x).
+    const diameter=4n*rx*rx*ry*ry*scale;let unit=1n<<52n;
+    const root=(den,up)=>{
+      if(den>=diameter)return 0n;
+      const n=(diameter-den)*unit*unit,lo=integerSqrt(n/den);
+      return up&&lo*lo*den<n?lo+1n:lo;
+    };
+    let kappa=[root(d[1],false),root(d[0],true)];
+    if(exactRadical&&d[0]===d[1]&&kappa[0]!==kappa[1]) {
+      // A rational cotangent can have an odd denominator. On the rare
+      // conic-pair fallback retain it exactly by changing the common scale.
+      const disc=d[0]*(diameter-d[0]),t=integerSqrt(disc);
+      if(t*t===disc){unit=d[0];kappa=exactInterval(t);}
+    }
+    const sweep=part.start?s.sweep:1-s.sweep,sign=sweep?1n:-1n;
+    const centerSide=s.large===sweep,skew=scaleInterval(kappa,(centerSide?1n:-1n)*k);
+    const gx=addInterval(scaleInterval(hx,-unit),scaleInterval(skew,-ey));
+    const gy=addInterval(scaleInterval(hy,-unit),scaleInterval(skew,ex));
+    const tx=scaleInterval(gy,-sign),ty=scaleInterval(gx,sign);
+    // In the ellipse's unit-circle coordinates each secant turns from the
+    // tangent by half its swept angle. With x=|sweep angle|/2, bound the
+    // last secant using cot(x/2)=cot(x)+sqrt(1+cot²(x)). Rounded-down
+    // integers enclose the true cotangents even for a near-diameter arc.
+    const ux=scaleInterval(addInterval(multiplyInterval(xy,tx),multiplyInterval(yy,ty)),-sign);
+    const uy=scaleInterval(addInterval(multiplyInterval(xx,tx),multiplyInterval(xy,ty)),sign);
+    const n=BigInt(count);let divisor=1n,cot=s.large?-kappa[1]:kappa[0];
+    while(2n*divisor<=n){cot+=integerSqrt(unit*unit+cot*cot);divisor*=2n;}
+    // tan is convex on [0,π/2), so tan(x/n) <= divisor/n * tan(x/divisor).
+    // If the cotangent enclosure reaches zero, the conjugate radius alone
+    // still bounds the turn on an arc leaf (n >= 2).
+    const target=cot===0n?[ux,uy]:[addInterval(scaleInterval(tx,n*k*cot),scaleInterval(ux,divisor*unit)),
+      addInterval(scaleInterval(ty,n*k*cot),scaleInterval(uy,divisor*unit))];
+    return {rays:[[tx,ty],target],xx:scaleInterval(xx,unit),xy:scaleInterval(xy,unit),yy:scaleInterval(yy,unit),gx,gy,centerSide};
+  }
+  function sectionValues(part) {
+    const v=sectionPoints(part).flatMap(p=>[p.x,p.y]),s=part.occurrence.s;
+    if(s.type==='A')v.push(s.rx,s.ry);
+    return v;
+  }
+  function sectionRays(part) {
+    if(part.rays)return part.rays;
+    const values=scaledIntegers(sectionValues(part));
+    const rays=part.occurrence.s.type==='A'?arcSection(part,values)?.rays:integerSection(part,values).map(v=>v.map(exactInterval));
+    return part.rays=rays||[];
+  }
+  function rayHullsSeparate(left,right) {
+    if(!left.length||!right.length)return false;
+    const normals=[[1n,0n],[0n,1n]];
+    // A separating support passes through an extreme corner, which can
+    // differ from the center of the enclosure for an SVG ellipse tangent.
+    for(const [x,y] of [...left,...right]) {
+      normals.push([y[0],-x[0]]);
+      if(x[0]!==x[1])normals.push([y[0],-x[1]]);
+      if(y[0]!==y[1])normals.push([y[1],-x[0]],[y[1],-x[1]]);
+    }
+    for(const [nx,ny] of normals) {
+      const side=([x,y])=>addInterval(scaleInterval(x,nx),scaleInterval(y,ny));
+      const a=left.map(side),b=right.map(side);
+      if((a.every(v=>v[0]>=0n)&&b.every(v=>v[1]<=0n)&&(a.at(-1)[0]>0n||b.at(-1)[1]<0n))||
+         (b.every(v=>v[0]>=0n)&&a.every(v=>v[1]<=0n)&&(b.at(-1)[0]>0n||a.at(-1)[1]<0n)))return true;
+    }
+    return false;
+  }
+  // Only ambiguous finite portions reach elimination. Powers are ascending
+  // integer coefficients in the original outgoing parameter of the command.
+  const scalePolynomial=(p,k)=>p.map(v=>v*k);
+  function addPolynomial(a,b,sign=1n) {
+    return Array.from({length:Math.max(a.length,b.length)},(_,i)=>(a[i]||0n)+sign*(b[i]||0n));
+  }
+  function multiplyPolynomial(a,b) {
+    const out=Array(a.length+b.length-1).fill(0n);
+    for(let i=0;i<a.length;i++)for(let j=0;j<b.length;j++)out[i+j]+=a[i]*b[j];
+    return out;
+  }
+  /** @param {bigint[]} values @returns {bigint[][]} */
+  function commandPowers(values) {
+    return [0,1].map(i=>{
+      const o=values[i],z=values[values.length-2+i]-o;
+      if(values.length===4)return [0n,z];
+      const h=values[2+i]-o,k=values[4+i]-o;
+      return [0n,3n*h,3n*(k-2n*h),z+3n*(h-k)];
+    });
+  }
+  /** @param {bigint[][]} curve @param {bigint[][]} other */
+  function curveResultant(curve,other) {
+    const [x,y]=curve,[px,py]=other;
+    // The symmetric Bézout matrix for x(u)-px(t), y(u)-py(t) has at
+    // most three rows. A finite common point makes its determinant zero.
+    let degree=x.length-1;while(degree&&!x[degree]&&!y[degree])degree--;
+    if(!degree)return [0n];
+    const entry=i=>addPolynomial(scalePolynomial(px,y[i]),scalePolynomial(py,x[i]),-1n);
+    const det=(i,j)=>x[i]*y[j]-y[i]*x[j];
+    const a=entry(1);if(degree===1)return a;
+    const b=entry(2),bb=multiplyPolynomial(b,b),d=det(2,1);
+    if(degree===2)return addPolynomial(scalePolynomial(a,d),bb,-1n);
+    const c=entry(3),e=addPolynomial(c,[d]),f=det(3,1),g=det(3,2);
+    // det [[a,b,c],[b,e,f],[c,f,g]]
+    const first=multiplyPolynomial(a,addPolynomial(scalePolynomial(e,g),[f*f],-1n));
+    const middle=multiplyPolynomial(b,addPolynomial(scalePolynomial(b,g),scalePolynomial(c,f),-1n));
+    const last=multiplyPolynomial(c,addPolynomial(scalePolynomial(b,f),multiplyPolynomial(e,c),-1n));
+    return addPolynomial(addPolynomial(first,middle,-1n),last);
+  }
+  /** @param {any} arc @param {bigint[][]} curve */
+  function conicExcludes(arc,curve,scale,allowFar) {
+    if(!arc)return false;
+    const [x,y]=curve,terms=[[multiplyPolynomial(x,x),arc.xx],
+      [scalePolynomial(multiplyPolynomial(x,y),2n),arc.xy],[multiplyPolynomial(y,y),arc.yy],[x,arc.gx],[y,arc.gy]];
+    // For t>=0 the lower/upper coefficient polynomials bound the true
+    // implicit value, including any uncertainty in ellipse rotation/center.
+    const lo=[],hi=[];
+    for(const [poly,coefficient] of terms)for(let i=0;i<poly.length;i++) {
+      const bound=scaleInterval(coefficient,poly[i]);lo[i]=(lo[i]||0n)+bound[0];hi[i]=(hi[i]||0n)+bound[1];
+    }
+    return (lo.find(v=>v!==0n)>0n&&noInteriorRoot(lo,scale,allowFar))||
+      (hi.find(v=>v!==0n)<0n&&noInteriorRoot(hi,scale,allowFar));
+  }
+  function noInteriorRoot(p,scale,allowFar) {
+    if(!p)return false;
+    let first=0,last=p.length-1;
+    while(first<=last&&!p[first])first++; // Factor just the authorized t=0.
+    while(last>=first&&!p[last])last--;
+    if(first>last)return false;
+    const degree=last-first,k=BigInt(scale),factorial=[1n],weights=[];
+    for(let i=1;i<=degree;i++)factorial.push(factorial[i-1]*BigInt(i));
+    for(let i=0;i<=degree;i++)weights.push(p[first+i]*k**BigInt(degree-i)*factorial[degree-i]);
+    // Bernstein coefficients of the remaining polynomial over [0,1/k],
+    // multiplied by k^degree * degree! to keep every operation integral.
+    const controls=Array.from({length:degree+1},(_,j)=>{
+      let sum=0n,falling=1n;
+      for(let i=0;i<=j;i++){sum+=weights[i]*falling;falling*=BigInt(j-i);}
+      return sum;
+    });
+    if(!allowFar&&controls[degree]===0n)return false;
+    let budget=96;
+    function excludes(values,depth) {
+      if(values.every(v=>v>=0n)||values.every(v=>v<=0n))return true;
+      if(--budget<=0||depth>=32)return false;
+      const left=[],right=[];let row=values;
+      while(row.length) {
+        const shift=BigInt(row.length-1);left.push(row[0]<<shift);right.unshift(row[row.length-1]<<shift);
+        row=row.slice(1).map((v,i)=>v+row[i]);
+      }
+      return left[degree]!==0n&&excludes(left,depth+1)&&excludes(right,depth+1);
+    }
+    return excludes(controls,0);
+  }
+  /** @param {bigint} x @param {bigint} y @param {bigint} r @param {boolean} negative */
+  function rationalCircleCenter(x,y,r,negative) {
+    // Relative to the shared point, 2C = e ± sqrt(D(4r²-D))/D Je.
+    // SVG radius correction puts the center at e/2. Keep the denominator
+    // for exact comparisons even when the half-angle cotangent is nondyadic.
+    const d=x*x+y*y,slack=4n*r*r-d,disc=slack>0n?d*slack:0n;
+    const root=integerSqrt(disc);
+    if(root*root!==disc)return null;
+    const skew=negative?-root:root;
+    return {x:d*x-skew*y,y:d*y+skew*x,d};
+  }
+  function scaledArcSupports(a,b,va,vb,swap=false) {
+    const r=va[4],s=vb[swap?5:4];
+    if(a.centerSide!==b.centerSide||va[5]*s!==vb[swap?4:5]*r)return false;
+    const ax=(va[2]-va[0])*s,ay=(va[3]-va[1])*s,bx=(vb[2]-vb[0])*r,by=(vb[3]-vb[1])*r;
+    // In common axes a signed scaling about the shared boundary point
+    // maps one complete ellipse to the other, including radius correction.
+    // Negative scale gives external tangency; +1 would give coincidence.
+    return (ax===-bx&&ay===-by)||(r!==s&&ax===bx&&ay===by);
+  }
+  /** @param {any} a @param {any} b @param {bigint[]} va @param {bigint[]} vb */
+  function tangentCircles(a,b,va,vb) {
+    if(!a||!b||va[4]!==va[5]||vb[4]!==vb[5])return false;
+    if(scaledArcSupports(a,b,va,vb))return true;
+    const r=va[4],s=vb[4],ax=va[2]-va[0],ay=va[3]-va[1],bx=vb[2]-vb[0],by=vb[3]-vb[1];
+    // Otherwise tangent centers must be rational. The identity 2C·e=|e|² fixes their
+    // ratio if one center is rational. For two uncorrected circles that
+    // ratio is ±s/r; nonparallel chords then fix both center coordinates.
+    const u=rationalCircleCenter(ax,ay,r,a.centerSide),v=rationalCircleCenter(bx,by,s,b.centerSide);
+    return !!u&&!!v&&u.x*v.y===u.y*v.x&&(u.x*v.d!==v.x*u.d||u.y*v.d!==v.y*u.d);
+  }
+  function isolatedEllipseSupports(a,b,va,vb,sa,sb) {
+    if(!a||!b)return false;
+    if(va[4]===va[5]&&vb[4]===vb[5])return tangentCircles(a,b,va,vb);
+    // Compare the actual emitted degree values. Subtract in common integer
+    // units so a near-quarter-turn never rounds into an exact axis swap.
+    const left=sa.angle*180/Math.PI,right=sb.angle*180/Math.PI;
+    if(left===right) {
+      if(scaledArcSupports(a,b,va,vb))return true;
+    } else {
+      const [x,y,quarter]=scaledIntegers([left,right,90]),turn=x-y;
+      if(turn%quarter===0n&&scaledArcSupports(a,b,va,vb,(turn/quarter)%2n!==0n))return true;
+    }
+    const nonzero=v=>v[0]>0n||v[1]<0n;
+    const parallel=(ax,ay,bx,by)=>{
+      const d=subtractInterval(multiplyInterval(ax,by),multiplyInterval(ay,bx));
+      return d[0]===0n&&d[1]===0n;
+    };
+    if(!parallel(a.gx,a.gy,b.gx,b.gy))return false;
+    const k=nonzero(a.gx)?'gx':'gy';if(!nonzero(a[k]))return false;
+    // F(p) = pᵀHp + g·p. Exact gradient proportionality cancels both
+    // linear terms in g1[k] F2 - g2[k] F1, leaving a quadratic form Q.
+    const difference=key=>subtractInterval(multiplyInterval(a[k],b[key]),multiplyInterval(b[k],a[key]));
+    const xx=difference('xx'),xy=difference('xy'),yy=difference('yy');
+    const det=subtractInterval(multiplyInterval(xx,yy),multiplyInterval(xy,xy));
+    if(det[0]>0n)return true; // A definite Q vanishes only at the origin.
+    if(det[0]!==0n||det[1]!==0n)return false;
+    // A nonzero rank-one Q forces every common point onto its kernel. If
+    // that line is the common tangent, pᵀHp is strictly positive elsewhere.
+    if(nonzero(xx))return parallel(xx,xy,a.gx,a.gy);
+    return nonzero(yy)&&parallel(xy,yy,a.gx,a.gy);
+  }
+  function chordSide(part,points) {
+    const {s}=part.occurrence;
+    if(s.type==='L')return 0;
+    if(s.type==='A')return (part.start?s.sweep:1-s.sweep)?-1:1;
+    const a=orientationSign(points[0],points[3],points[1]),b=orientationSign(points[0],points[3],points[2]);
+    return a*b<0?null:a||b;
+  }
+  function endpointContactIsolated(a,b,allowFar) {
+    const sa=a.occurrence.s,sb=b.occurrence.s,pa=sectionPoints(a),pb=sectionPoints(b);
+    if(!equalCoordinates(pa[0],pb[0]))return false;
+    if(sa.type==='L'&&sb.type==='L')return true; // The finite chord test is exact.
+    if(equalCoordinates(pa.at(-1),pb.at(-1))&&(allowFar||a.occurrence.count>1||b.occurrence.count>1)) {
+      // The open sweep of a nondegenerate ellipse is strictly to one side
+      // of its full chord, including complementary arcs of a closed ring.
+      const left=chordSide(a,pa),right=chordSide(b,pb);
+      if(left!==null&&right!==null&&left!==right&&left*right<=0)return true;
+    }
+    const aArc=sa.type==='A',bArc=sb.type==='A';
+    if(!aArc&&!bArc&&polynomialHullsSeparate(pa,pb))return true;
+    if(rayHullsSeparate(sectionRays(a),sectionRays(b)))return true;
+    const av=sectionValues(a),bv=sectionValues(b),integers=scaledIntegers(av.concat(bv));
+    const va=integers.slice(0,av.length),vb=integers.slice(av.length);
+    const ka=sa.type==='C'?cubicTerminalScale(a):1,kb=sb.type==='C'?cubicTerminalScale(b):1;
+    const ellipsePair=aArc&&bArc&&(sa.rx!==sa.ry||sb.rx!==sb.ry);
+    const ca=aArc?arcSection(a,va,ellipsePair):null,cb=bArc?arcSection(b,vb,ellipsePair):null;
+    if(aArc&&bArc)return isolatedEllipseSupports(ca,cb,va,vb,sa,sb);
+    if(aArc)return conicExcludes(ca,commandPowers(vb),kb,allowFar);
+    if(bArc)return conicExcludes(cb,commandPowers(va),ka,allowFar);
+    const x=commandPowers(va),y=commandPowers(vb);
+    // Either parameter can exclude the support root. This also handles a
+    // line whose infinite extension, beyond the finite edge, hits the curve.
+    return noInteriorRoot(curveResultant(x,y),kb,allowFar)||noInteriorRoot(curveResultant(y,x),ka,allowFar);
+  }
+  function intersectionPair(c,i,isCurved,other,j,otherCurved,incidences) {
+    // Keep the full graph's ordering and its metric near-contact tie breaks.
+    if(c.id<other.id)return intersectionPair(other,j,otherCurved,c,i,isCurved,0);
+    const p=c.flat,q=other.flat,a=p[i-1],b=p[i],ta=q[j-1],tb=q[j];
+    let cg,og;
+    if(c===other&&(incidences&4)&&!equalCoordinates(b,ta))incidences&=~4;
+    if(c.id!==other.id&&(c.a===other.a||c.a===other.b||c.b===other.a||c.b===other.b)) {
+      cg=intersectionGeometry(c);og=intersectionGeometry(other);
+      if(i===cg.first&&j===og.first&&c.a===other.a&&equalCoordinates(a,ta))incidences|=1;
+      if(i===cg.first&&j===og.last&&c.a===other.b&&equalCoordinates(a,tb))incidences|=2;
+      if(i===cg.last&&j===og.first&&c.b===other.a&&equalCoordinates(b,ta))incidences|=4;
+      if(i===cg.last&&j===og.last&&c.b===other.b&&equalCoordinates(b,tb))incidences|=8;
+    }
+    const bothEnds=incidences===6||incidences===9;
+    if(segmentConflict(a,b,ta,tb,!!incidences)&&!(bothEnds&&(isCurved||otherCurved)))return 1;
+    if(incidences&&(isCurved||otherCurved)) {
+      cg??=intersectionGeometry(c);og??=c===other?cg:intersectionGeometry(other);
+      for(let bit=0;bit<4;bit++)if(incidences&(1<<bit)) {
+        const left=(bit<2?cg.starts:cg.ends).get(i),right=(bit%2?og.ends:og.starts).get(j);
+        if(!left&&!right&&c===other)continue; // Intra-command subdivision join.
+        if(left&&right&&c===other&&left.occurrence===right.occurrence)continue;
+        if(!left||!right||!endpointContactIsolated(left,right,bothEnds))return 2;
+        if(bothEnds&&left.occurrence.s.type==='L'&&right.occurrence.s.type==='L')return 1;
+      }
+    } else if(!incidences&&(isCurved||otherCurved)&&Math.min(segmentDistance(a,ta,tb),segmentDistance(b,ta,tb),segmentDistance(ta,a,b),segmentDistance(tb,a,b))<
       (isCurved?c.flatTolerance:0)+(otherCurved?other.flatTolerance:0)+.0001)return 2;
     return 0;
+  }
+  function visitChordRows(a,b,margin,visit) {
+    // Enlarge each row in y before clipping, then enlarge its x interval.
+    // This retains every possible contact while avoiding a diagonal's full box.
+    const cell=12;
+    const xmin=Math.floor((Math.min(a.x,b.x)-margin)/cell),xmax=Math.floor((Math.max(a.x,b.x)+margin)/cell);
+    const ymin=Math.floor((Math.min(a.y,b.y)-margin)/cell),ymax=Math.floor((Math.max(a.y,b.y)+margin)/cell);
+    if(xmax-xmin<=1||ymax-ymin<=1) {
+      for(let y=ymin;y<=ymax;y++)visit(y,xmin,xmax);
+      return;
+    }
+    const dx=b.x-a.x,dy=b.y-a.y;
+    for(let y=ymin;y<=ymax;y++) {
+      const t0=clamp((y*cell-margin-a.y)/dy,0,1),t1=clamp(((y+1)*cell+margin-a.y)/dy,0,1);
+      const x0=a.x+t0*dx,x1=a.x+t1*dx;
+      const first=Math.max(xmin,Math.floor((Math.min(x0,x1)-margin-1e-8)/cell));
+      const last=Math.min(xmax,Math.floor((Math.max(x0,x1)+margin+1e-8)/cell));
+      visit(y,first,last);
+    }
   }
   function createIntersectionIndex(initialCapacity=0) {
     // Versioned records let accepted chains change without rebuilding the
     // unchanged graph. Stale records are ignored and compacted when they
     // outnumber active records; this affects storage, never validation gates.
-    const cell=12;
     let hash=new Map(),chains=[],curved=[],versions=[],counts=[],capacity=Math.max(8,initialCapacity),used=0,active=0,stamp=0;
     let chainIds=new Uint32Array(capacity),pointIndices=new Uint32Array(capacity),generations=new Uint32Array(capacity),seen=new Uint32Array(capacity);
     let minXs=new Float64Array(capacity),minYs=new Float64Array(capacity),maxXs=new Float64Array(capacity),maxYs=new Float64Array(capacity);
@@ -3573,15 +4697,15 @@ function createTracer() {
       minXs=copy(minXs,Float64Array);minYs=copy(minYs,Float64Array);maxXs=copy(maxXs,Float64Array);maxYs=copy(maxYs,Float64Array);
     };
     function addChord(c,i) {
-      const a=c.flat[i-1],b=c.flat[i];if(dist2(a,b)<1e-18)return;
+      const a=c.flat[i-1],b=c.flat[i];if(equalCoordinates(a,b))return;
       if(used===capacity)grow();
       const id=used++,minX=Math.min(a.x,b.x),maxX=Math.max(a.x,b.x),minY=Math.min(a.y,b.y),maxY=Math.max(a.y,b.y);
       chainIds[id]=c.id;pointIndices[id]=i;generations[id]=versions[c.id]||0;
       minXs[id]=minX;maxXs[id]=maxX;minYs[id]=minY;maxYs[id]=maxY;
       counts[c.id]++;active++;
-      for(let y=Math.floor((minY-.026)/cell);y<=Math.floor((maxY+.026)/cell);y++)for(let x=Math.floor((minX-.026)/cell);x<=Math.floor((maxX+.026)/cell);x++) {
+      visitChordRows(a,b,.026,(y,first,last)=>{for(let x=first;x<=last;x++) {
         const key=x+','+y;let bin=hash.get(key);if(!bin){bin=[];hash.set(key,bin);}bin.push(id);
-      }
+      }});
     }
     function beginChain(c) {
       chains[c.id]=c;curved[c.id]=c.segments.some(s=>s.type!=='L');counts[c.id]=0;
@@ -3591,7 +4715,7 @@ function createTracer() {
     function query(c,i,isCurved,excluded,visit) {
       const a=c.flat[i-1],b=c.flat[i],minX=Math.min(a.x,b.x),maxX=Math.max(a.x,b.x),minY=Math.min(a.y,b.y),maxY=Math.max(a.y,b.y);
       if(++stamp===4294967296){seen.fill(0);stamp=1;}
-      for(let y=Math.floor((minY-.026)/cell);y<=Math.floor((maxY+.026)/cell);y++)for(let x=Math.floor((minX-.026)/cell);x<=Math.floor((maxX+.026)/cell);x++) {
+      visitChordRows(a,b,.026,(y,first,last)=>{for(let x=first;x<=last;x++) {
         const bin=hash.get(x+','+y);if(!bin)continue;
         for(const record of bin)if(seen[record]!==stamp) {
           seen[record]=stamp;
@@ -3600,7 +4724,7 @@ function createTracer() {
           if(maxX+margin<minXs[record]||maxXs[record]+margin<minX||maxY+margin<minYs[record]||maxYs[record]+margin<minY)continue;
           visit(other,pointIndices[record],otherCurved);
         }
-      }
+      }});
     }
     function replace(c) {
       active-=counts[c.id]||0;
@@ -3621,15 +4745,23 @@ function createTracer() {
     const outside=p=>p.x< -1e-7||p.y< -1e-7||p.x>g.w+1e-7||p.y>g.h+1e-7;
     for(const c of chains) {
       const p=c.flat,isCurved=c.segments.some(s=>s.type!=='L');local.beginChain(c);
+      // The local index contains earlier nonzero chords of this chain.
+      // Repeated vertices do not interrupt adjacency, including at the seam.
+      if(isCurved&&intersectionGeometry(c).unsafe.size){bad.add(c.id);uncertain.add(c.id);}
+      let first=0,previous=0,last=p.length-1;
+      if(c.closed)while(last>0&&equalCoordinates(p[last-1],p[last]))last--;
       for(let i=1;i<p.length;i++) {
-        const a=p[i-1],b=p[i];if(dist2(a,b)<1e-18)continue;
+        const a=p[i-1],b=p[i];if(equalCoordinates(a,b))continue;
         if(outside(a)||outside(b))bad.add(c.id);
         const visit=(other,j,otherCurved)=>{
-          const conflict=intersectionPair(c,i,isCurved,other,j,otherCurved);
+          const incidences=other.id===c.id?((j===previous?2:0)|(c.closed&&i===last&&j===first?4:0)):0;
+          const conflict=intersectionPair(c,i,isCurved,other,j,otherCurved,incidences);
           if(conflict){bad.add(c.id);bad.add(other.id);if(conflict===2){uncertain.add(c.id);uncertain.add(other.id);}}
         };
         if(index)index.query(c,i,isCurved,excluded,visit);
         local.query(c,i,isCurved,null,visit);local.addChord(c,i);
+        if(!first)first=i;
+        previous=i;
       }
     }
     return {bad,uncertain,checkedSegments:local.checkedSegments};
@@ -3671,6 +4803,13 @@ function createTracer() {
       }
       if(refined)({bad,uncertain,checkedSegments}=validateIntersections(g));
     }
+    let ownershipPaths;
+    if(!context?.ownership||allowRefinement) {
+      const index=ownershipIndex(faces);
+      ownershipPaths=g.chains.map(c=>{
+        const path=index.geometry(c);if(path.uncertainAt)mark(c.id);return path;
+      });
+    }
     // Preserve the cyclic order of incident boundaries at every junction.
     const incident=new Map();
     for(const c of g.chains)if(!c.freeLoop)for(const [n,atStart] of [[c.a,true],[c.b,false]]){
@@ -3687,7 +4826,7 @@ function createTracer() {
       return {ok:bad.size===0,bad,checkedSegments};
     }
     const models=faces.map(f=>{
-      const rings=g.loops[f.id].map(r=>ringPoints(r,g.chains,'flat'));
+      const rings=g.loops[f.id].map(r=>ringPoints(r,ownershipPaths,'flat'));
       let minX=Infinity,minY=Infinity,maxX=-Infinity,maxY=-Infinity;
       const bounds=rings.map(ring=>{
         const box={minX:Infinity,minY:Infinity,maxX:-Infinity,maxY:-Infinity};
@@ -3746,7 +4885,7 @@ function createTracer() {
             let localized=false;
             for(const he of g.loops[id][j]) {
               const c=g.chains[he>>1];
-              if(insideSwept(p,c.raw,c.flat)){mark(c.id);localized=true;}
+              if(insideSwept(p,c.raw,ownershipPaths[c.id].flat)){mark(c.id);localized=true;}
             }
             if(!localized)g.loops[id][j].forEach(h=>mark(h>>1));
             found=true;
@@ -3766,12 +4905,40 @@ function createTracer() {
   function pathString(segments) {return segments.length?`M${xy(segments[0].a)}${segments.map(segmentString).join('')}Z`:'';}
   function polygonVertices(segments) {
     if(!segments.length||segments.some(s=>s.type!=='L'))return null;
-    const pts=segments.map(s=>s.a);let changed=true;
-    while(changed&&pts.length>3){changed=false;for(let i=0;i<pts.length;i++){
-      const a=pts[(i+pts.length-1)%pts.length],b=pts[i],c=pts[(i+1)%pts.length];
-      if(segmentDistance(b,a,c)<1e-9){pts.splice(i,1);changed=true;break;}
-    }}
-    return pts.length<=128?pts:null;
+    const pts=segments.map(s=>s.a),n=pts.length;
+    if(n<=3)return pts;
+    const previous=new Int32Array(n),next=new Int32Array(n),pending=new Uint8Array(n),heap=[];
+    for(let i=0;i<n;i++){previous[i]=(i+n-1)%n;next[i]=(i+1)%n;}
+    const removable=i=>segmentDistance(pts[i],pts[previous[i]],pts[next[i]])<1e-9;
+    const enqueue=i=>{
+      if(pending[i]||!removable(i))return;
+      pending[i]=1;let at=heap.length;heap.push(i);
+      while(at){const parent=(at-1)>>1;if(heap[parent]<=i)break;heap[at]=heap[parent];at=parent;}
+      heap[at]=i;
+    };
+    for(let i=0;i<n;i++)enqueue(i);
+    let count=n;
+    // Removing a point changes only its two neighbors. Original index order
+    // preserves the first-removable choice, including the cyclic seam, without
+    // rescanning every unaffected vertex or shifting the remaining array.
+    while(heap.length&&count>3) {
+      const i=heap[0],last=heap.pop();
+      if(heap.length) {
+        let at=0;
+        while(at*2+1<heap.length) {
+          let child=at*2+1;if(child+1<heap.length&&heap[child+1]<heap[child])child++;
+          if(heap[child]>=last)break;heap[at]=heap[child];at=child;
+        }
+        heap[at]=last;
+      }
+      pending[i]=0;
+      // A queued neighbor can stop being collinear before its turn arrives.
+      if(!removable(i))continue;
+      const a=previous[i],b=next[i];next[a]=b;previous[b]=a;next[i]=-1;count--;
+      enqueue(a);enqueue(b);
+    }
+    if(count>128)return null;
+    return pts.filter((_,i)=>next[i]>=0);
   }
   function exportSVG(g,faces,palette,options) {
     const visible=f=>f.color>=0&&!f.omit,parts=[],counts={circle:0,ellipse:0,rect:0,polygon:0,path:0,lines:0,arcs:0,cubics:0};
@@ -3804,7 +4971,12 @@ function createTracer() {
       counts.path++;parts.push(`<path fill="${fill}" fill-rule="evenodd" d="${all.map(pathString).join('')}"/>`);
     }
     const ow=options.outputWidth,oh=options.outputHeight;
-    const svg=`<svg xmlns="http://www.w3.org/2000/svg" width="${ow}" height="${oh}" viewBox="0 0 ${g.w} ${g.h}">\n${parts.join('\n')}\n</svg>`;
+    // Resizing can round the working dimensions to a different aspect ratio.
+    // Restore the requested viewport in that case, while ordinary exports keep
+    // SVG's aspect-preserving behavior when embedded in a differently sized box.
+    const ratio=g.w/g.h;
+    const aspect=Math.abs(ow/oh-ratio)<=2*Number.EPSILON*ratio?'':' preserveAspectRatio="none"';
+    const svg=`<svg xmlns="http://www.w3.org/2000/svg" width="${ow}" height="${oh}" viewBox="0 0 ${g.w} ${g.h}"${aspect}>\n${parts.join('\n')}\n</svg>`;
     return {svg,counts};
   }
   function smoothnessReport(chains) {
@@ -3822,45 +4994,63 @@ function createTracer() {
     const {width:w,height:h}=image;
     if(!Number.isInteger(w)||!Number.isInteger(h)||w<1||h<1)throw Error('Expected RGBA data with valid width and height.');
     if(w*h>4_000_000)throw Error('The working raster is limited to 4 million pixels.');
-    const data=image.data;
+    let data=image.data;
     const kind=ArrayBuffer.isView(data)?typedArrayKind.call(data):null,array=Array.isArray(data);
     const length=kind?typedArrayLength.call(data):array?data.length:undefined;
     if(length!==w*h*4)throw Error('Expected RGBA data with valid width and height.');
     // Native unsigned byte views (including Buffer and other realms) already
     // enforce this range. Intrinsic getters use the real view kind and length,
-    // ignoring shadowed public metadata. Check other numeric containers once.
+    // ignoring shadowed public metadata. Snapshot other numeric containers as
+    // they are validated, so accessors cannot change a channel after its check.
     if(kind!=='Uint8Array'&&kind!=='Uint8ClampedArray') {
-      for(let i=0;i<length;i++)if(!Number.isInteger(data[i])||data[i]<0||data[i]>255)throw Error('Expected RGBA data as an array of integer bytes.');
+      const bytes=new Uint8Array(length);
+      for(let i=0;i<length;i++) {
+        if(array&&!Object.prototype.hasOwnProperty.call(data,i))throw Error('Expected RGBA data as an array of integer bytes.');
+        const value=data[i];
+        if(!Number.isInteger(value)||value<0||value>255)throw Error('Expected RGBA data as an array of integer bytes.');
+        bytes[i]=value;
+      }
+      data=bytes;
     }
     const opts={colors:0,tolerance:1.25,noise:10,minArea:6,removeBackground:false,preserveDetails:true,smoothJunctions:true,...options};
-    for(const key of ['colors','tolerance','noise','minArea'])if(!Number.isFinite(+opts[key]))throw Error(`Invalid ${key}.`);
-    opts.colors=clamp(Math.round(opts.colors),0,64);opts.tolerance=clamp(+opts.tolerance,.15,6);opts.noise=clamp(+opts.noise,0,40);opts.minArea=clamp(Math.round(opts.minArea),0,10000);
+    if(opts.preserveDetails===undefined)opts.preserveDetails=true;
+    for(const key of ['colors','tolerance','noise','minArea']) {
+      const value=+opts[key];
+      if(!Number.isFinite(value))throw Error(`Invalid ${key}.`);
+      opts[key]=value;
+    }
+    opts.colors=clamp(Math.round(opts.colors),0,64);opts.tolerance=clamp(opts.tolerance,.15,6);opts.noise=clamp(opts.noise,0,40);opts.minArea=clamp(Math.round(opts.minArea),0,10000);
     opts.outputWidth=Number(opts.outputWidth??w);opts.outputHeight=Number(opts.outputHeight??h);
     if(!Number.isFinite(opts.outputWidth)||!Number.isFinite(opts.outputHeight)||opts.outputWidth<=0||opts.outputHeight<=0)throw Error('Invalid SVG output dimensions.');
     // Keep ambiguous-fragment recovery at its established trigger while allowing
     // denser source-supported artwork through the independent capacity guard.
     const autoRecoveryRegions=5000,maxRegions=20000;
-    const regionLimitError=()=>Error(`More than 20,000 regions (${faces.length.toLocaleString('en-US')} detected). Reduce the working size or clean up unwanted speckles.`);
+    const regionLimitError=count=>Error(`More than 20,000 regions (${count.toLocaleString('en-US')} detected). Reduce the working size or clean up unwanted speckles.`);
     const started=Date.now();progress('Denoising and finding flat colors');
-    const {rgb,opaque,alpha}=prepare(data,w,h,opts.noise),{palette,labels,relabeledPixels:decodedRelabeledPixels=0,uncertainPixels=0,recoveredPaints=0,weakPaintPixels=0,mixtures=new Map()}=quantize(rgb,opaque,w,h,opts.colors,opts.noise,opts.preserveDetails,alpha,opts.noise>0?data:null);
+    const {rgb,opaque,alpha}=prepare(data,w,h,opts.noise),{palette,labels,relabeledPixels:decodedRelabeledPixels=0,uncertainPixels=0,recoveredPaints=0,weakPaintPixels=0,mixtures=new Map(),sourceCoverageVerified=false}=quantize(rgb,opaque,w,h,opts.colors,opts.noise,opts.preserveDetails,alpha,opts.noise>0?data:null);
     progress('Separating regions and removing small speckles');
-    let autoRecovery={pixels:0,fragments:0};
+    let autoRecovery={pixels:0,fragments:0},partition=null;
     if(!opts.colors&&opts.noise>0&&opts.minArea>1) {
-      const {ids,list:faces}=components(labels,w,h);
+      partition=components(labels,w,h);
+      const {ids,list:faces}=partition;
       if(faces.length>autoRecoveryRegions) {
         // Reconcile mixture shades before area cleanup can erase fragments
         // of one continuous source contour or open its enclosed holes.
         progress('Resolving mixture-color fragments in Auto');
         autoRecovery=recoverAutoFragments(data,labels,ids,faces,palette,w,h,opts.noise,mixtures);
+        if(autoRecovery.pixels)partition=null;
       }
     }
-    const removedPixels=removeSpeckles(labels,w,h,opts.minArea,palette,opts.preserveDetails,mixtures);
-    let {ids,list:faces}=components(labels,w,h);
-    if(faces.length>maxRegions)throw regionLimitError();
+    const cleanup=removeSpeckles(labels,w,h,opts.minArea,palette,opts.preserveDetails,mixtures,partition);
+    const removedPixels=cleanup.removed;
+    partition=cleanup.partition||components(labels,w,h,maxRegions);
+    let {ids,list:faces}=partition;
+    if(partition.count>maxRegions)throw regionLimitError(partition.count);
     const sourceRelabeledPixels=refineSourceOwnership(data,labels,ids,faces,palette,w,h,opts.noise,mixtures);
     if(sourceRelabeledPixels) {
-      ({ids,list:faces}=components(labels,w,h));
-      if(faces.length>maxRegions)throw regionLimitError();
+      partition=components(labels,w,h,maxRegions);
+      ({ids,list:faces}=partition);
+      if(partition.count>maxRegions)throw regionLimitError(partition.count);
     }
     const relabeledPixels=decodedRelabeledPixels+sourceRelabeledPixels+autoRecovery.pixels;
     let retainedThreePaintPixels=0;
@@ -3873,7 +5063,7 @@ function createTracer() {
     }
     progress('Building one shared boundary network');
     const g=graphOf(ids,w,h,faces);g.noise=opts.noise;g.preserveDetails=!!opts.preserveDetails;g.smoothJunctions=!!opts.smoothJunctions;
-    sampleBoundaries(g,rgb,faces,palette,alpha,mixtures,data,ids);witnesses(ids,w,h,faces,opts.preserveDetails,rgb,palette,opts.noise,g);
+    sampleBoundaries(g,sourceCoverageVerified?data:rgb,faces,palette,alpha,mixtures,data,ids,sourceCoverageVerified?4:3);witnesses(ids,w,h,faces,opts.preserveDetails,rgb,palette,opts.noise,g);
     const warnings=[],tolerance=opts.tolerance;
     progress('Fitting primitives and tangent-continuous curves');
     const guideCount=fitGraph(g,faces,tolerance);

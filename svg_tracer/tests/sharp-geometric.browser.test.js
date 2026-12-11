@@ -1,12 +1,12 @@
 /* Copyright 2026 Joschua Gandert - SPDX-License-Identifier: Apache-2.0 */
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, test } from "bun:test";
 import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
 import { launchChromium } from "./helpers/browser.cjs";
 
 const require = createRequire(import.meta.url);
 const { createSharpGeometricMetrics, cases, assertTopology, assertCurvedExterior,
-    assertSmoothExterior, assertStraightSourceSides } = require("./helpers/sharp-geometric.cjs");
+    assertSmoothExterior, assertStraightSourceSides, assertAutoPaints } = require("./helpers/sharp-geometric.cjs");
 let browser;
 let page;
 const results = new Map();
@@ -70,6 +70,5 @@ test("large Auto recovers all six source-supported long hole sides", () => {
 });
 
 test.each(cases.filter(config => !config.options.colors))("Auto treats blue shading as one paint: $name", config => {
-    const metric = results.get(config.name);
-    expect(metric.stats.colors, JSON.stringify(metric.stats)).toBe(2);
+    assertAutoPaints(config, results.get(config.name));
 });

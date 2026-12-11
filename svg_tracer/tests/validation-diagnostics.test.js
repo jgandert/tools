@@ -173,7 +173,8 @@ test("intersection diagnostics classify failures and retain replacement chain st
         checkedSegments: result.checkedSegments });
     for (const reason of ["bounds", "intersection", "flattening uncertainty"]) {
         const chain = (id, flat, curved = false) => ({
-            id, flat, raw: flat, segments: [{ type: curved ? "C" : "L" }], flatTolerance: .0125,
+            id, flat, raw: flat, segments: flat.slice(1).map((b, i) => curved ?
+                { type: "C", a: flat[i], c1: flat[i], c2: b, b } : { type: "L", a: flat[i], b }), flatTolerance: .0125,
             a: { id: id * 2, p: flat[0] }, b: { id: id * 2 + 1, p: flat.at(-1) },
             retry: 0, fitTolerance: 1.25, exact: false,
         });
@@ -184,7 +185,7 @@ test("intersection diagnostics classify failures and retain replacement chain st
         const flat = reason === "bounds" ? [{ x: -.1, y: 2 }, { x: 10, y: 2 }] :
             reason === "intersection" ? [{ x: 5, y: 0 }, { x: 5, y: 8 }] :
                 [{ x: 1, y: 6.005 }, { x: 10, y: 6.005 }];
-        const trial = { ...graph.chains[0], flat, retry: 4, fitTolerance: .03125, exact: true };
+        const trial = { ...chain(0, flat, reason === "flattening uncertainty"), retry: 4, fitTolerance: .03125, exact: true };
         const replacements = new Map([[0, trial]]), before = structuredClone(graph);
         const expected = baseline.createIntersectionValidator(graph).validate(replacements);
         globalThis.validationStages = { events: [] };
@@ -232,5 +233,33 @@ test("cached ownership diagnostics retain area and witness attribution with tria
             reason, point: faces[0].witness, chains: [0],
             states: [{ id: 0, retry: 3, tolerance: .0625, exact: false }],
         });
+    }
+});
+
+
+test("both ownership validators identify the unresolved curve, its trial state and protected point", () => {
+    const core = readFileSync(new URL("../tracer.js", import.meta.url), "utf8");
+    const source = instrumentValidationCore(core).replace("return {trace};", "return {validate,createJointOwnershipValidator,flatten};");
+    const api = new Function(`${source}\nreturn createTracer();`)();
+    const p = (x, y) => ({ x, y });
+    const raw = [p(3, 4), p(8, 4), p(8, 9), p(3, 9)];
+    raw.push(raw[0]);
+    const node = { id: 0, p: raw[0] };
+    const lines = points => points.slice(1).map((b, index) => ({ type: "L", a: points[index], b }));
+    const chain = { id: 0, a: node, b: node, raw, flat: raw, segments: lines(raw), flatTolerance: .0125,
+        freeLoop: true, closed: true, right: 0, left: -1, retry: 0, fitTolerance: 1, exact: false };
+    const graph = { w: 12, h: 12, chains: [chain], loops: [[[0]]] };
+    const witness = p(5.5, 4.5), faces = [{ id: 0, color: 0, witness }];
+    const top = raw.map(q => q.y === 4 ? p(q.x, 4.495) : q);
+    const segments = lines(top);
+    segments[0] = { ...segments[0], type: "C", c1: p(4, 4.5016), c2: p(7, 4.5016) };
+    const trial = { ...chain, segments, flat: api.flatten(segments, .0125), retry: 3, fitTolerance: .0625 };
+    const local = api.createJointOwnershipValidator(graph, faces);
+    for (const validate of [() => api.validate({ ...graph, chains: [trial] }, faces, false, false),
+        () => local.validate(new Map([[0, trial]]))]) {
+        globalThis.validationStages = { events: [] };
+        expect([...validate().bad]).toEqual([0]);
+        expect(globalThis.validationStages.events).toContainEqual({ reason: "witness curve uncertainty", point: witness, chains: [0],
+            states: [{ id: 0, retry: 3, tolerance: .0625, exact: false }] });
     }
 });

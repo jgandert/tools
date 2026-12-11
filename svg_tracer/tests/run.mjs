@@ -1,24 +1,40 @@
 #!/usr/bin/env node
 /** Run the maintained regressions without benchmarks or diagnostic studies. */
-import { readdirSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { readdirSync, statSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, parse, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 
 const directory = dirname(fileURLToPath(import.meta.url));
 const root = dirname(directory);
-const group = process.argv[2] || 'all';
+const group = process.argv[2] ?? 'all';
 if (process.argv.length > 3 || !['core', 'browser', 'all'].includes(group)) {
     console.error('Usage: node tests/run.mjs [core|browser|all]');
     process.exit(2);
 }
 
-const files = readdirSync(directory).sort();
 const isBrowser = name => name === 'browser.test.js' || name.endsWith('.browser.test.js');
-const javascript = files.filter(name => name.endsWith('.test.js') &&
-    (group === 'all' || isBrowser(name) === (group === 'browser')));
-const bun = process.env.BUN_BINARY || (process.versions.bun ? process.execPath : 'bun');
-const python = process.env.PYTHON_BINARY || 'python3';
+const files = readdirSync(directory, { withFileTypes: true })
+    .filter(({ name }) => {
+        if (name === 'test.cjs' || name.endsWith('.test.cjs')) return group !== 'browser';
+        return name.endsWith('.test.js') && (group === 'all' || isBrowser(name) === (group === 'browser'));
+    })
+    .filter(entry => entry.isFile() || entry.isSymbolicLink() && statSync(join(directory, entry.name)).isFile())
+    .map(entry => entry.name).sort();
+const javascript = files.filter(name => name.endsWith('.test.js'));
+if (group !== 'core' && !javascript.some(isBrowser)) {
+    console.error(`No browser regression suites found in ${directory}.`);
+    process.exit(1);
+}
+// Anchor explicit paths before changing cwd, without collapsing symlink/.. traversal.
+// Bare names retain PATH lookup; a Windows drive-relative path uses that drive's cwd.
+function executable(command) {
+    if (isAbsolute(command) || basename(command) === command) return command;
+    const drive = parse(command).root;
+    return `${drive ? resolve(drive) : process.cwd()}${sep}${command.slice(drive.length)}`;
+}
+const bun = executable(process.env.BUN_BINARY || (process.versions.bun ? process.execPath : 'bun'));
+const python = executable(process.env.PYTHON_BINARY || 'python3');
 const commands = [];
 if (group !== 'browser') {
     for (const name of ['test.cjs', ...files.filter(name => name.endsWith('.test.cjs'))]) {

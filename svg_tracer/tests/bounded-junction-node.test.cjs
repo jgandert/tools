@@ -45,7 +45,7 @@ function segmentDistance(p,a,b) {
   return Math.hypot(p.x-a.x-t*dx,p.y-a.y-t*dy);
 }
 
-let stage;
+let stage,targetPoint;
 const observe=(g,faces,tolerance,fit)=>{
   const chains=g.chains.map(c=>({chain:c,a:c.a,b:c.b,samples:c.samples,raw:c.raw,
     sampleValues:clone(c.samples),rawValues:clone(c.raw),segments:clone(c.segments),fitTolerance:c.fitTolerance}));
@@ -57,7 +57,19 @@ const observe=(g,faces,tolerance,fit)=>{
     for(const s of c.segments){for(const key of ['a','b','c1','c2'])if(s[key])Object.freeze(s[key]);Object.freeze(s);}
     Object.freeze(c.segments);
   }
-  const accepted=fit(g,faces,tolerance);
+  // Isolate the authored shade-start junction. Improvements to ordinary
+  // fitting can make other nodes eligible too; those independent proposals
+  // must not turn this single-operation immutability test into a batch test.
+  const target=[...g.nodes.values()].reduce((a,b)=>distance(a.original,targetPoint)<distance(b.original,targetPoint)?a:b);
+  assert.equal(target.out.length,3,'The authored shade start is a three-branch junction');
+  const locks=new Map([...g.nodes.values()].map(node=>[node,node.locked]));
+  let accepted;
+  try {
+    for(const node of g.nodes.values())if(node!==target)node.locked=true;
+    accepted=fit(g,faces,tolerance);
+  } finally {
+    for(const [node,locked] of locks)node.locked=locked;
+  }
   stage={g,faces,tolerance,chains,nodes,accepted};return accepted;
 };
 const createTracer=new Function('observe',`${observed}\nreturn createTracer;`)(observe);
@@ -74,6 +86,7 @@ for(const transform of transforms)for(const colors of [0,3]) {
     const p=transform.map({x:x+.5,y:y+.5});
     data.set(input.data.subarray(4*(y*96+x),4*(y*96+x)+4),4*(Math.floor(p.y)*96+Math.floor(p.x)));
   }
+  targetPoint=transform.map({x:48.23,y:40.17});
   const result=createTracer().trace({width:96,height:96,data},{colors,noise:0,minArea:0,debug:true});
   const context=`${transform.name}, ${colors||'Auto'} paints`,{g,faces,tolerance,chains,nodes,accepted}=stage;
   assert.equal(accepted,1,`${context}: exercise one accepted local repair`);

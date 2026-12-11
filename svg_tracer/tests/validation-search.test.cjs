@@ -6,6 +6,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+const { determinant } = require('./helpers/exact-orientation.cjs');
 const corePath = path.resolve(process.argv[2] || path.join(__dirname, '..', 'tracer.js'));
 const source = fs.readFileSync(corePath, 'utf8');
 const hook = 'return {trace};';
@@ -13,17 +14,21 @@ assert.equal(source.split(hook).length, 2, 'One self-contained factory return');
 const context = { module: { exports: {} } };
 vm.createContext(context);
 vm.runInContext(source.replace(hook,
-    'return {trace,validateIntersections,insideSwept,inside,segmentConflict,project,same,dist2};'), context);
-const { validateIntersections, insideSwept, inside, segmentConflict, project, same, dist2 } = context.module.exports.createTracer();
+    'return {trace,validateIntersections,insideSwept,inside,segmentConflict,project,same};'), context);
+const { validateIntersections, insideSwept, inside, segmentConflict, project, same } = context.module.exports.createTracer();
 
 // The oracle deliberately enumerates ALL previous segments, without a spatial
 // grid, bounds rejection, or duplicate suppression. It reuses the established
 // exact pair predicate to isolate the correctness of the optimized search.
 function exhaustive(g) {
+    const equal = (a, b) => a.x === b.x && a.y === b.y;
     const segments = [], bad = new Set(), uncertain = new Set();
-    for (const chain of g.chains) for (let i = 1; i < chain.flat.length; i++) {
+    // Build the sequence of actual chords independently of the index's
+    // original point offsets. Consecutive identical vertices share one index.
+    const chains = g.chains.map(chain => ({ ...chain, flat: chain.flat.filter((p, i, points) =>
+        !i || p.x !== points[i - 1].x || p.y !== points[i - 1].y) }));
+    for (const chain of chains) for (let i = 1; i < chain.flat.length; i++) {
         const a = chain.flat[i - 1], b = chain.flat[i];
-        if (dist2(a, b) < 1e-18) continue;
         if ([a, b].some(p => p.x < -1e-7 || p.y < -1e-7 || p.x > g.w + 1e-7 || p.y > g.h + 1e-7)) bad.add(chain.id);
         const curved = chain.segments.some(segment => segment.type !== 'L');
         for (const other of segments) {
@@ -32,11 +37,10 @@ function exhaustive(g) {
                 chain.closed && ((i === 1 && other.i === chain.flat.length - 1) ||
                     (other.i === 1 && i === chain.flat.length - 1)));
             if (chain !== previous) {
-                for (const [node, endpoint] of [[chain.a, chain.flat[0]], [chain.b, chain.flat.at(-1)]]) {
-                    for (const [otherNode, otherEndpoint] of [[previous.a, previous.flat[0]], [previous.b, previous.flat.at(-1)]]) {
-                        if (node === otherNode && same(endpoint, otherEndpoint) &&
-                            (same(a, endpoint) || same(b, endpoint)) &&
-                            (same(other.a, otherEndpoint) || same(other.b, otherEndpoint))) allowed = true;
+                for (const [node, endpoint, edge] of [[chain.a, chain.flat[0], 1], [chain.b, chain.flat.at(-1), chain.flat.length - 1]]) {
+                    for (const [otherNode, otherEndpoint, otherEdge] of [[previous.a, previous.flat[0], 1],
+                        [previous.b, previous.flat.at(-1), previous.flat.length - 1]]) {
+                        if (node === otherNode && i === edge && other.i === otherEdge && equal(endpoint, otherEndpoint)) allowed = true;
                     }
                 }
             }
@@ -64,14 +68,16 @@ function exhaustiveInside(p, poly) {
     let parity = false;
     for (let i = 1; i < poly.length; i++) {
         const a = poly[i - 1], b = poly[i];
-        if ((a.y > p.y) !== (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x) parity = !parity;
+        const [lo, hi] = a.y < b.y ? [a, b] : [b, a];
+        if (p.y >= lo.y && p.y < hi.y && determinant(lo, hi, p) > 0n) parity = !parity;
     }
     return parity;
 }
 function check(chains) {
     const graph = { w: 96, h: 96, chains: chains.map((flat, id) => ({ id, flat,
         a: {}, b: {}, closed: same(flat[0], flat.at(-1)),
-        segments: [{ type: id % 3 ? 'C' : 'L' }], flatTolerance: id % 2 ? .0125 : .001 })) };
+        segments: flat.slice(1).map((b, i) => id % 3 ? { type: 'C', a: flat[i], c1: flat[i], c2: b, b } :
+            { type: 'L', a: flat[i], b }), flatTolerance: id % 2 ? .0125 : .001 })) };
     // Deliberately share several endpoints across otherwise unrelated chains.
     const shared = new Map();
     for (const chain of graph.chains) for (const [key, p] of [['a', chain.flat[0]], ['b', chain.flat.at(-1)]]) {
@@ -124,12 +130,13 @@ for (const length of [79, 80, 81, 128, 517]) {
         return point(48 + radius * Math.cos(angle), Math.round((48 + radius * Math.sin(angle)) * 4) / 4);
     });
     raw[raw.length - 1] = raw[0];
+    const reversed = raw.slice().reverse();
     const fitted = raw.map(p => point(p.x + (random() - .5), p.y + (random() - .5)));
     const probes = [...raw, ...fitted, ...raw.map(p => point(random() * 96, p.y)),
         ...Array.from({ length: 512 }, () => point(random() * 96, random() * 96))];
     for (const p of probes) {
         assert.equal(inside(p, raw), exhaustiveInside(p, raw), `Indexed ring ${ringCases++}`);
-        assert.equal(inside(p, raw, true), exhaustiveInside(p, raw.slice().reverse()), `Reversed indexed ring ${ringCases++}`);
+        assert.equal(inside(p, reversed), exhaustiveInside(p, reversed), `Reversed indexed ring ${ringCases++}`);
         assert.equal(insideSwept(p, raw, fitted), exhaustiveInside(p, raw.concat(fitted.slice().reverse(), [raw[0]])),
             `Long ownership band ${bandCases++}`);
     }

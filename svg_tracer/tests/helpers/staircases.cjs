@@ -1,15 +1,18 @@
 /* Copyright 2026 Joschua Gandert - SPDX-License-Identifier: Apache-2.0 */
 'use strict';
 
-// A staircase alternates nearly axis-aligned legs while advancing in
-// both coordinates. Reversals, ordinary corners and curved segments end a run.
+// Input is an ordered, connected contour. A closed contour is a ring.
+// "turns" counts alternating, nearly axis-aligned legs with a fixed direction
+// on each axis. Two legs form an ordinary corner. Report the first witness
+// that reaches the maximum, including its endpoint at that command.
 function staircaseRun(segments, closed = true) {
-    let xSign = 0, ySign = 0, axis = null, turns = 0, start = null;
+    let xSign = 0, ySign = 0, axis = null, legStart = null, turns = 0, start = null;
     let worst = { turns: 0, start: null, end: null };
     const reset = () => {
         xSign = 0;
         ySign = 0;
         axis = null;
+        legStart = null;
         turns = 0;
         start = null;
     };
@@ -23,10 +26,22 @@ function staircaseRun(segments, closed = true) {
             continue;
         }
         const sign = Math.sign(nextAxis === 'x' ? dx : dy);
-        if (nextAxis === 'x' && xSign && sign !== xSign || nextAxis === 'y' && ySign && sign !== ySign) reset();
+        const previousSign = nextAxis === 'x' ? xSign : ySign;
+        if (previousSign && sign !== previousSign) {
+            if (nextAxis === axis) reset();
+            else {
+                // The whole preceding perpendicular leg also starts a valid
+                // suffix with the new direction, even when split into commands.
+                turns = 1;
+                start = legStart;
+            }
+        }
         if (nextAxis === 'x') xSign = sign;
         else ySign = sign;
-        if (axis !== nextAxis) turns++;
+        if (axis !== nextAxis) {
+            turns++;
+            legStart = segment.a;
+        }
         axis = nextAxis;
         start ||= segment.a;
         if (turns > worst.turns) worst = { turns, start, end: segment.b };

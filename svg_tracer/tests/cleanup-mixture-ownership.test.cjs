@@ -58,7 +58,7 @@ for(const orientation of ['original','horizontal','vertical','transpose'])for(co
   const stableThree=JSON.stringify(mixtures.get(sites.stableThree)),stablePair=JSON.stringify(mixtures.get(sites.stablePair));
   const ownChangedSeeds=mixtures.get(sites.ownChanged).paints.map(p=>p.seed);
   const beforeCount=[...mixtures.values()].filter(m=>m.paints.length===3).length;
-  const removed=removeSpeckles(labels,width,height,6,palette,true,mixtures);
+  const {removed}=removeSpeckles(labels,width,height,6,palette,true,mixtures);
   assert(removed>0,context);
   assert.equal(labels[sites.dependent],oldLabels[sites.dependent],`${context}: dependent pixel keeps its original ownership`);
   assert.notEqual(labels[sites.seed],oldLabels[sites.seed],`${context}: cleanup recolors the supporting seed`);

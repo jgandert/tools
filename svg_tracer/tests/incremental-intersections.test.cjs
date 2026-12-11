@@ -15,6 +15,12 @@ const oracle=load(corePath,'validateIntersections,createIntersectionValidator'),
 const normalize=result=>({bad:[...result.bad].sort((a,b)=>a-b),uncertain:[...result.uncertain].sort((a,b)=>a-b)});
 const point=(x,y)=>({x,y});
 const line=(a,b)=>({type:'L',a,b});
+function chords(flat,curved) {
+  return flat.slice(1).map((b,i)=>curved?{type:'C',a:flat[i],c1:flat[i],c2:b,b}:line(flat[i],b));
+}
+function edited(c,flat,curved=c.segments[0].type==='C') {
+  return {...c,flat,segments:chords(flat,curved)};
+}
 function proceduralGrid(api) {
   const width=40,height=40,paints=[[255,255,255],[37,116,201],[203,67,51],[60,195,89]],data=new Uint8ClampedArray(width*height*4);
   for(let y=0;y<height;y++)for(let x=0;x<width;x++)data.set([...paints[(Math.floor(x/8)%2)+2*(Math.floor(y/8)%2)],255],4*(y*width+x));
@@ -42,7 +48,7 @@ function graph(paths,options={}) {
   const node=p=>{const key=`${p.x},${p.y}`;if(!byPoint.has(key)){const n={id:next++,p};nodes.set(n.id,n);byPoint.set(key,n);}return byPoint.get(key);};
   const chains=paths.map((flat,id)=>({id,flat,raw:flat,samples:flat,a:node(flat[0]),b:node(flat.at(-1)),
     closed:flat.length>2&&flat[0].x===flat.at(-1).x&&flat[0].y===flat.at(-1).y,
-    segments:[{type:options.curved?.includes(id)?'C':'L'}],flatTolerance:options.tolerances?.[id]??.0125}));
+    segments:chords(flat,options.curved?.includes(id)),flatTolerance:options.tolerances?.[id]??.0125}));
   return {w:128,h:128,chains,nodes};
 }
 const fixtures=[
@@ -88,18 +94,19 @@ for(const {name,g} of fixtures) {
       old.flat.map((p,i)=>i?point(p.x-30,p.y+30):p),
       old.flat.map((p,i)=>i?point(p.x,p.y):point(-.01,p.y)),
     ];
-    for(let edit=0;edit<edits.length;edit++)compare(g,index,new Map([[id,{...old,flat:edits[edit]}]]),`${name}: chain ${id} edit ${edit}`);
+    for(let edit=0;edit<edits.length;edit++)compare(g,index,new Map([[id,edited(old,edits[edit])]]),`${name}: chain ${id} edit ${edit}`);
     for(const flatTolerance of [.001,.0125])compare(g,index,new Map([[id,{...old,flatTolerance}]]),`${name}: chain ${id} tolerance ${flatTolerance}`);
-    compare(g,index,new Map([[id,{...old,segments:[{type:old.segments[0].type==='C'?'L':'C'}]}]]),`${name}: chain ${id} curve classification`);
+    compare(g,index,new Map([[id,edited(old,old.flat,old.segments[0].type!=='C')]]),`${name}: chain ${id} curve classification`);
   }
   for(let trial=0;trial<24;trial++) {
     const ids=[trial%g.chains.length,(trial+1)%g.chains.length],replacements=new Map();
-    for(const id of ids){const c=g.chains[id];replacements.set(id,{...c,flat:c.flat.map(p=>point(p.x+(random()-.5)*20,p.y+(random()-.5)*20)),flatTolerance:trial%2?.001:.0125});}
+    for(const id of ids){const c=g.chains[id];const flat=c.flat.map(p=>point(p.x+(random()-.5)*20,p.y+(random()-.5)*20));
+      replacements.set(id,{...edited(c,flat),flatTolerance:trial%2?.001:.0125});}
     compare(g,index,replacements,`${name}: two changed chains ${trial}`);
   }
   if(name==='proximity on cell boundary')for(const gap of [0,5e-9,1e-8,1.01e-8,.0021-1e-9,.0021,.0021+1e-9,.0136-1e-9,.0136,.0136+1e-9,.0251-1e-9,.0251,.0251+1e-9]) {
     const old=g.chains[1],flat=old.flat.map(p=>point(p.x,g.chains[0].flat[0].y+gap));
-    for(const flatTolerance of [.001,.0125])compare(g,index,new Map([[1,{...old,flat,flatTolerance}]]),`${name}: gap ${gap}, tolerance ${flatTolerance}`);
+    for(const flatTolerance of [.001,.0125])compare(g,index,new Map([[1,{...edited(old,flat),flatTolerance}]]),`${name}: gap ${gap}, tolerance ${flatTolerance}`);
   }
 }
 
@@ -116,7 +123,7 @@ const committed=graph([[point(4,20),point(12,20)],[point(80,20),point(88,20)]],{
 const persistent=candidate.createIntersectionValidator(committed);
 function moved(id,x,y) {
   const old=committed.chains[id],flat=[point(x,y),point(x+8,y)];
-  const a={...old.a,p:flat[0]},b={...old.b,p:flat[1]};return {...old,a,b,flat};
+  const a={...old.a,p:flat[0]},b={...old.b,p:flat[1]};return {...edited(old,flat),a,b};
 }
 for(let step=0;step<48;step++) {
   const x=4+(step%6)*12,y=20+(Math.floor(step/6)%4)*12;

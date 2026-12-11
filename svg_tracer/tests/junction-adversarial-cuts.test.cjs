@@ -11,29 +11,20 @@ async function main() {
     // not buy a bowed shade termination. Reflections exercise both chain orders.
     const source = junctionSource({ rotation: 11 * Math.PI / 8, slope: 0, cutBend: .25 });
     const { width, height } = source.input;
+    const palette = source.paints.map(paintHex).sort();
+    const variants = [
+        { name: 'clean' },
+        { name: 'edge (31,0) green +1', x: 31, y: 0, rgba: [211, 227, 244, 255], green: 228 },
+        { name: 'corner (0,0) green -1', x: 0, y: 0, rgba: [255, 255, 255, 255], green: 254 },
+    ];
     const transforms = [
         { name: 'original', map: p => p },
         { name: 'horizontal reflection', map: p => ({ x: width - p.x, y: p.y }) },
         { name: 'vertical reflection', map: p => ({ x: p.x, y: height - p.y }) },
         { name: 'transpose', map: p => ({ x: p.y, y: p.x }) },
     ];
-    const measurements = [];
-    for (const transform of transforms) {
-        const data = new Uint8ClampedArray(source.input.data.length);
-        for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
-            const p = transform.map({ x: x + .5, y: y + .5 });
-            const from = 4 * (y * width + x);
-            const to = 4 * (Math.floor(p.y) * width + Math.floor(p.x));
-            data.set(source.input.data.subarray(from, from + 4), to);
-        }
-        const shape = {
-            ...source,
-            input: { width, height, data },
-            local: p => source.local(transform.map(p)),
-        };
-        const result = createTracer().trace(shape.input, { colors: 3, noise: 0, minArea: 0, debug: true });
-        const context = transform.name;
-        assert.deepEqual(result.stats.palette.slice().sort(), source.paints.map(paintHex).sort(), context);
+    function measure(result, shape, context) {
+        assert.deepEqual(result.stats.palette.slice().sort(), palette, context);
         assert.equal(result.stats.regions, 4, `${context}: background, body, shade, and separate shade swatch`);
         assert.match(result.stats.validation, /^passed/, context);
         assert.equal(result.stats.fallbackChains, 0, context);
@@ -60,9 +51,48 @@ async function main() {
         for (const endpoint of endpoints) {
             assert.deepEqual(endpoint, endpoints[0], `${context}: every incident boundary uses one endpoint`);
         }
-        measurements.push({ transform: context, cutError, outerError });
+        return { cutError, outerError };
     }
-    console.log(JSON.stringify({ test: 'heldout curved shade cuts', passed: true, cases: transforms.length, measurements }));
+
+    const tracer = createTracer();
+    const measurements = [];
+    for (const variant of variants) {
+        // A one-byte change far from the junction leaves its authored cut intact.
+        // Change the source pixel before reflecting either the image or its coordinates.
+        const raster = source.input.data.slice();
+        if (variant.rgba) {
+            const { x, y, rgba, green } = variant;
+            const at = 4 * (y * width + x);
+            assert.deepEqual(Array.from(raster.subarray(at, at + 4)), rgba, variant.name);
+            const p = source.local({ x: x + .5, y: y + .5 });
+            assert(Math.hypot(p.x, p.y) > 40, `${variant.name} must be distant from the authored junction`);
+            raster[at + 1] = green;
+        }
+        for (const transform of transforms) {
+            const data = new Uint8ClampedArray(raster.length);
+            for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+                const p = transform.map({ x: x + .5, y: y + .5 });
+                const from = 4 * (y * width + x);
+                const to = 4 * (Math.floor(p.y) * width + Math.floor(p.x));
+                data.set(raster.subarray(from, from + 4), to);
+            }
+            const shape = {
+                ...source,
+                input: { width, height, data },
+                local: p => source.local(transform.map(p)),
+            };
+            const originalBytes = data.slice();
+            for (const colors of [0, 3]) for (const noise of [0, 10, 30]) {
+                const context = `${variant.name}, ${transform.name}, colors=${colors || 'Auto'}, noise=${noise}`;
+                const result = tracer.trace(shape.input, { colors, noise, minArea: 0, debug: true });
+                assert.deepEqual(shape.input.data, originalBytes, `${context} modified the shared input`);
+                const errors = measure(result, shape, context);
+                measurements.push({ variant: variant.name, transform: transform.name, colors, noise, ...errors });
+            }
+        }
+    }
+    assert.equal(measurements.length, 72);
+    console.log(JSON.stringify({ test: 'heldout curved shade cuts', passed: true, cases: measurements.length, measurements }));
 }
 
 main().catch(error => { console.error(error); process.exitCode = 1; });
