@@ -1,0 +1,339 @@
+<!doctype html>
+<html lang="en" class="theme-teal">
+    <head>
+        <meta charset="UTF-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="color-scheme" content="light dark">
+        <title>QR Code Generator</title>
+        <meta name="description" content="Create a QR code from text or a URL, customize its appearance and download a PNG or SVG offline.">
+        <link rel="icon" href="icon.svg" type="image/svg+xml">
+        <!-- © 2026 Joschua Gandert - License: Apache 2.0 -->
+        <link rel="stylesheet" href="../one.css">
+        <style>
+            :root {
+                --aside-width: min(22rem, 92vw);
+            }
+
+            body {
+                height: 100dvh;
+            }
+
+            main {
+                overflow: auto;
+            }
+
+            #preview {
+                flex: 1;
+                min-height: 16rem;
+                container-type: size;
+                text-align: center;
+            }
+
+            #stage {
+                width: min(100%, 100cqh - 4rem, 48rem);
+                aspect-ratio: 1;
+                border-radius: var(--radius);
+                background: var(--surface-container-low);
+            }
+
+            #stage .sym {
+                font-size: 6rem;
+                color: var(--on-surface-variant);
+            }
+
+            canvas {
+                width: 100%;
+                background: white;
+                box-shadow: var(--elevation-2);
+            }
+
+            canvas.transparent {
+                background: repeating-conic-gradient(#eee 0 25%, white 0 50%) 0 0 / 20px 20px;
+            }
+
+            [role="alert"] {
+                color: var(--error);
+            }
+
+            #logo-area::after {
+                white-space: normal;
+                overflow-wrap: anywhere;
+            }
+
+            @media (max-width: 480px) {
+                header button .sym {
+                    display: none;
+                }
+
+                body > header, header button {
+                    padding-inline: var(--spacing-sm);
+                }
+            }
+        </style>
+    </head>
+    <body>
+        <input type="checkbox" id="aside-state" class="aside-state-toggle" aria-label="Toggle settings">
+        <header>
+            <label for="aside-state" class="aside-toggle-btn"></label>
+            <hgroup>
+                <h1>
+                    QR<span class="hide-mobile"> Code</span> Generator
+                </h1>
+            </hgroup>
+            <button type="button" id="png" aria-label="Download PNG" class="btn-primary" disabled>
+                <span class="sym" aria-hidden="true">download</span>
+                <span>PNG</span>
+            </button>
+            <button type="button" id="svg" aria-label="Download SVG" disabled>
+                <span class="sym" aria-hidden="true">download</span>
+                <span>SVG</span>
+            </button>
+        </header>
+        <main id="content" class="flex-col gap-3">
+            <div>
+                <label for="message">Text or URL
+                    <textarea id="message" rows="3" placeholder="Enter text or a URL" spellcheck="false"
+                        aria-describedby="privacy error">https://example.test/eventguide</textarea>
+                </label>
+                <small id="privacy">Your text and logo stay on this device.</small>
+                <div id="error" role="alert"></div>
+            </div>
+            <div id="preview" class="flex-col flex-center gap-3">
+                <div id="stage" class="flex-center">
+                    <span class="sym" id="placeholder" aria-hidden="true">qr_code</span>
+                    <canvas id="code" role="img" aria-label="QR code preview" hidden></canvas>
+                </div>
+                <small id="status" role="status" aria-live="polite"></small>
+            </div>
+        </main>
+        <aside aria-label="Settings">
+            <fieldset>
+                <legend>Appearance</legend>
+                <label for="shape">Shape
+                    <select id="shape">
+                        <option value="square">Squares</option>
+                        <option value="rounded">Rounded squares</option>
+                        <option value="connected">Connected rounded squares</option>
+                        <option value="dots">Dots</option>
+                    </select>
+                </label>
+                <label for="ink" class="header-row">Code color
+                    <input type="color" id="ink" value="#000000">
+                </label>
+                <label for="smooth-markers" hidden>Smooth corner markers
+                    <input type="checkbox" id="smooth-markers" role="switch" checked>
+                </label>
+                <label for="gap">Transparent gaps
+                    <input type="checkbox" id="gap" role="switch">
+                </label>
+                <label for="transparent">Transparent background
+                    <input type="checkbox" id="transparent" role="switch" aria-describedby="gap-help">
+                </label>
+                <small id="gap-help" hidden>Place the code on a plain light surface and keep the margin clear.</small>
+            </fieldset>
+
+            <fieldset>
+                <legend>Center logo</legend>
+                <label for="logo" id="logo-area" class="file-drop-area">
+                    <span class="sr-only">Choose a logo</span>
+                    <input type="file" id="logo" accept="image/png,image/jpeg,image/svg+xml" aria-describedby="logo-help logo-error">
+                </label>
+                <small id="logo-help">PNG or JPEG up to 4 MiB, or static SVG up to 128 KiB. SVG logos stay vector in SVG downloads. Logos require high error correction (H).</small>
+                <div id="logo-error" role="alert"></div>
+                <button type="button" id="remove" hidden>Remove logo</button>
+            </fieldset>
+            <fieldset>
+                <legend>Error correction</legend>
+                <label for="level">Minimum level
+                    <select id="level" aria-describedby="level-help">
+                        <option value="L">Low (L)</option>
+                        <option value="M" selected>Medium (M)</option>
+                        <option value="Q">Quartile (Q)</option>
+                        <option value="H">High (H)</option>
+                    </select>
+                </label>
+                <small id="level-help">Higher levels tolerate more damage but can make the code denser. The level increases automatically when it fits the same grid.</small>
+            </fieldset>
+        </aside>
+        <script src="../one.js"></script>
+        <script src="exact-qr/dist/exact-qr.js"></script>
+        <script>
+            /* global one */
+            const {ExactQR} = window;
+            const byId = id => document.getElementById(id);
+            const message = byId("message");
+            const canvas = byId("code");
+            const shape = byId("shape");
+            const gap = byId("gap");
+            const transparent = byId("transparent");
+            const smoothMarkers = byId("smooth-markers");
+            const level = byId("level");
+            const logoInput = byId("logo");
+            const logoArea = byId("logo-area");
+            const preview = byId("preview");
+            const png = byId("png");
+            const svg = byId("svg");
+            let logo;
+            let result;
+            let saving = false;
+            let previousLevel;
+
+            function updateActions() {
+                const busy = saving || logoInput.disabled;
+                preview.setAttribute("aria-busy", String(busy));
+                png.disabled = svg.disabled = busy || !result;
+            }
+
+            // Apply the styled renderer's minimum contrast against white to plain codes too.
+            function codeColor() {
+                const color = byId("ink").value;
+                const channels = color.slice(1).match(/../g).map(pair => parseInt(pair, 16) / 255);
+                const [r, g, b] = channels.map(c => c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+                if (1.05 / (0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05) < 4.5) {
+                    throw new Error("Choose a darker code color for contrast against white.");
+                }
+                return color;
+            }
+
+            function render() {
+                result = null;
+                byId("error").textContent = "";
+                message.removeAttribute("aria-invalid");
+                smoothMarkers.parentElement.hidden = shape.value === "square";
+                gap.disabled = shape.value === "connected";
+                const moduleGap = gap.checked && !gap.disabled;
+                byId("gap-help").hidden = !moduleGap && !transparent.checked;
+                canvas.classList.toggle("transparent", transparent.checked);
+                gap.parentElement.hidden = gap.disabled;
+                let status = "Enter text or a URL to preview your QR code.";
+                try {
+                    if (message.value) {
+                        const encoding = logo ? {ecc: "H", minVersion: 2} : {minEcc: level.value};
+                        const qr = ExactQR.encodeText(message.value, encoding);
+                        const options = {
+                            scale: 12,
+                            foreground: codeColor(),
+                            background: transparent.checked ? "transparent" : "white",
+                            moduleShape: shape.value,
+                            smoothMarkers: smoothMarkers.checked,
+                            moduleGap,
+                            logo
+                        };
+                        ExactQR.renderCanvas(qr, canvas, options);
+                        result = {qr, options};
+                        status = `${qr.size} x ${qr.size} modules · Version ${qr.version} · Correction ${qr.ecc}`;
+                    }
+                } catch (error) {
+                    status = "Preview unavailable.";
+                    if (error.code === "CAPACITY_EXCEEDED") {
+                        message.setAttribute("aria-invalid", "true");
+                        byId("error").textContent = logo
+                            ? "Shorten the text or remove the logo to allow lower error correction."
+                            : "Text too long. Shorten it or try a lower error correction level.";
+                    } else {
+                        byId("error").textContent = error.message;
+                    }
+                }
+                canvas.hidden = !result;
+                byId("placeholder").hidden = Boolean(result);
+                byId("status").textContent = status;
+                updateActions();
+            }
+
+            function setLogo(pixels, name) {
+                logo = pixels;
+                if (logo) {
+                    logoArea.dataset.fileName = name;
+                } else {
+                    delete logoArea.dataset.fileName;
+                }
+                byId("remove").hidden = !logo;
+                if (logo && !level.disabled) {
+                    previousLevel = level.value;
+                    level.value = "H";
+                } else if (!logo) {
+                    level.value = previousLevel;
+                }
+                level.disabled = Boolean(logo);
+                render();
+            }
+
+            logoInput.addEventListener("change", async () => {
+                const file = logoInput.files[0];
+                if (!file) {
+                    return;
+                }
+                logoInput.value = "";
+                logoInput.disabled = byId("remove").disabled = true;
+                byId("logo-error").textContent = "";
+                const previousName = logoArea.dataset.fileName;
+                logoArea.dataset.fileName = "Reading logo...";
+                updateActions();
+                try {
+                    const pixels = await ExactQR.loadLogo(file);
+                    setLogo(pixels, file.name);
+                } catch (error) {
+                    if (previousName) {
+                        logoArea.dataset.fileName = previousName;
+                    } else {
+                        delete logoArea.dataset.fileName;
+                    }
+                    byId("logo-error").textContent = error.message;
+                } finally {
+                    logoInput.disabled = byId("remove").disabled = false;
+                    updateActions();
+                }
+            });
+
+            byId("remove").addEventListener("click", () => {
+                byId("logo-error").textContent = "";
+                setLogo(undefined, "");
+                logoInput.focus();
+            });
+
+            async function download(format) {
+                if (saving || logoInput.disabled || !result) {
+                    return;
+                }
+                const snapshot = result;
+                const {qr, options} = snapshot;
+                saving = true;
+                updateActions();
+                const button = byId(format);
+                const label = button.lastElementChild;
+                label.textContent = " Saving...";
+                try {
+                    const isPng = format === "png";
+                    const data = isPng ? await ExactQR.renderPngAsync(qr, options) : ExactQR.renderSvg(qr, options);
+                    if (result !== snapshot || logoInput.disabled) {
+                        return;
+                    }
+                    const blob = new Blob([data], {type: isPng ? "image/png" : "image/svg+xml"});
+                    const link = document.createElement("a");
+                    link.href = URL.createObjectURL(blob);
+                    link.download = `qr-code_${one.getTimestamp()}.${format}`;
+                    link.click();
+                    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+                } catch (error) {
+                    one.alert(error.message, "error");
+                } finally {
+                    label.textContent = " " + format.toUpperCase();
+                    saving = false;
+                    updateActions();
+                }
+            }
+
+            message.addEventListener("focus", () => {
+                if (message.value === message.defaultValue) {
+                    message.select();
+                }
+            }, {once: true});
+            for (const control of [message, level, byId("ink"), shape, smoothMarkers, gap, transparent]) {
+                control.addEventListener("input", render);
+            }
+            png.addEventListener("click", () => download("png"));
+            svg.addEventListener("click", () => download("svg"));
+            render();
+        </script>
+    </body>
+</html>

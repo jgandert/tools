@@ -1,0 +1,14 @@
+{
+  "name": "exact-qr-model2",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Dependency-free QR Code Model 2 encoder with exact text segmentation",
+  "type": "module",
+  "exports": "./src/index.js",
+  "files": ["src", "dist", "examples", "docs", "README.md"],
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node --test test/*.test.js"
+  }
+}

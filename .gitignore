@@ -310,6 +310,7 @@ out
 # Nuxt.js build / generate output
 .nuxt
 dist
+!/qr_gen/exact-qr/dist/
 .output
 
 # Gatsby files

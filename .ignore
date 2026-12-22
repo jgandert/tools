@@ -9,3 +9,4 @@
 *.svg
 /svg_tracer/copyrighted/
 /svg_tracer/tests/fixtures/
+/qr_gen/exact-qr/dist/
